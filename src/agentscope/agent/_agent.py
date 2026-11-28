@@ -1753,9 +1753,13 @@ class Agent:
 
         last_msg = self._get_last_msg()
         if last_msg:
-            # The completed tool call ids
+            # ``TOOL_RESULT_START`` persists a running placeholder result
+            # before external execution finishes. Only terminal results mean
+            # a submitted tool call is no longer awaiting an external reply.
             tool_result_ids = [
-                _.id for _ in last_msg.get_content_blocks("tool_result")
+                tool_result.id
+                for tool_result in last_msg.get_content_blocks("tool_result")
+                if tool_result.state != ToolResultState.RUNNING
             ]
 
             for tool_call in last_msg.get_content_blocks("tool_call"):

@@ -19,6 +19,7 @@ from agentscope.permission import (
     PermissionContext,
 )
 from agentscope.message import (
+    AssistantMsg,
     TextBlock,
     ToolCallBlock,
     ToolResultBlock,
@@ -467,6 +468,48 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
             {**msg_base, **_} for _ in expected_context_final
         ]
         self.assertListEqual(context_dicts, expected_context_final)
+
+    async def test_external_execution_resume_with_running_placeholder(self) -> None:
+        """Awaiting check ignores running placeholder tool results."""
+        self.agent.state.reply_id = "reply-running-placeholder"
+        self.agent.state.context = [
+            AssistantMsg(
+                id=self.agent.state.reply_id,
+                name=self.agent.name,
+                content=[
+                    ToolCallBlock(
+                        id=self.tool_call_id_1,
+                        name=self.sequential_tool_name,
+                        input=self.tool_input_1,
+                        state="submitted",
+                    ),
+                    ToolResultBlock(
+                        id=self.tool_call_id_1,
+                        name=self.sequential_tool_name,
+                        output=[],
+                        state=ToolResultState.RUNNING,
+                    ),
+                ],
+            ),
+        ]
+
+        external_result_event = ExternalExecutionResultEvent(
+            reply_id=self.agent.state.reply_id,
+            execution_results=[
+                ToolResultBlock(
+                    id=self.tool_call_id_1,
+                    name=self.sequential_tool_name,
+                    output=[
+                        TextBlock(text=self.sequential_result_1),
+                    ],
+                    state=ToolResultState.SUCCESS,
+                ),
+            ],
+        )
+
+        self.assertTrue(
+            await self.agent._check_incoming_event(external_result_event),
+        )
 
     async def test_sequential_external_execution(self) -> None:
         """Test multiple external execution tool calls in sequential execution.
