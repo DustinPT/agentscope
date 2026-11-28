@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Managed skill and MCP asset storage for agent-level workspace configuration."""
+"""Managed skill and MCP package storage for agent-level disclosure."""
 
 import asyncio
 import io

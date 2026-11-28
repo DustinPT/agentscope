@@ -36,7 +36,6 @@ from agentscope.workspace import AgentWorkspaceContext
 from agentscope.workspace._docker import DockerWorkspace
 from agentscope.workspace._docker._make_dockerfile import (
     DEFAULT_BASE_IMAGE,
-    DEFAULT_GATEWAY_PORT,
 )
 from ._base import IsolationPolicy, WorkspaceManagerBase
 
@@ -64,7 +63,6 @@ class DockerWorkspaceManager(WorkspaceManagerBase):
         base_image: str = DEFAULT_BASE_IMAGE,
         node_version: str = "20",
         extra_pip: list[str] | None = None,
-        gateway_port: int = DEFAULT_GATEWAY_PORT,
         env: dict[str, str] | None = None,
         default_mcps: list[MCPClient] | None = None,
         skill_paths: list[str] | None = None,
@@ -87,9 +85,6 @@ class DockerWorkspaceManager(WorkspaceManagerBase):
             extra_pip (`list[str] | None`, optional):
                 Extra Python packages to install into the container's
                 workspace venv at image-build time.
-            gateway_port (`int`, defaults to `DEFAULT_GATEWAY_PORT`):
-                Legacy field kept for config compatibility. Docker
-                workspaces no longer expose an MCP gateway port.
             env (`dict[str, str] | None`, optional):
                 Environment variables to set inside every workspace's
                 container.
@@ -110,7 +105,6 @@ class DockerWorkspaceManager(WorkspaceManagerBase):
         self._base_image = base_image
         self._node_version = node_version
         self._extra_pip = list(extra_pip or [])
-        self._gateway_port = gateway_port
         self._env = dict(env or {})
         self._default_mcps = list(default_mcps or [])
         self._skill_paths = list(skill_paths or [])
@@ -156,7 +150,6 @@ class DockerWorkspaceManager(WorkspaceManagerBase):
             base_image=self._base_image,
             node_version=self._node_version,
             extra_pip=self._extra_pip,
-            gateway_port=self._gateway_port,
             env=self._env,
         )
         await ws.initialize()

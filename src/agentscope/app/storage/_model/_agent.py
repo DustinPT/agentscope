@@ -26,7 +26,7 @@ class AgentSkillAsset(BaseModel):
 
 
 class AgentMCPAsset(BaseModel):
-    """Persisted metadata for a managed agent MCP asset."""
+    """Persisted metadata for a managed agent MCP package."""
 
     name: str = Field(description="Stable MCP name used as the business key.")
     archive_name: str = Field(description="Original uploaded ZIP filename.")
@@ -121,19 +121,19 @@ class AgentData(BaseModel):
 
     mcps: list[MCPClient] = Field(
         default_factory=list,
-        description="Workspace MCP servers shared by this agent.",
+        description="Fixed MCP server definitions disclosed to this agent.",
         title="MCP Servers",
     )
 
     mcp_assets: list[AgentMCPAsset] = Field(
         default_factory=list,
-        description="Managed MCP packages shared by this agent.",
+        description="Managed MCP packages disclosed to this agent.",
         title="MCP Assets",
     )
 
     skills: list[AgentSkillAsset] = Field(
         default_factory=list,
-        description="Workspace skills shared by this agent.",
+        description="Managed skills disclosed to this agent.",
         title="Skills",
     )
 

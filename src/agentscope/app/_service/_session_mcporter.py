@@ -8,10 +8,6 @@ from dataclasses import dataclass
 
 from ...mcp import MCPClient
 from ...workspace import AgentWorkspaceContext
-from ...workspace._context import (
-    agent_mcp_asset_runtime_dir,
-    sync_agent_mcp_asset,
-)
 from ._fixed_mcp_catalog import FixedMCPCatalog, FixedMCPEntry
 
 _SESSION_ENV_KEY = "AGENTSCOPE_SESSION_ID"
@@ -66,6 +62,27 @@ class SessionMcporter:
             "config",
             "mcporter.json",
         )
+
+    @property
+    def assets_root(self) -> str:
+        """Return the session-local directory for installed MCP packages."""
+        backend = self._workspace.get_backend()
+        return backend.join_path(
+            self._workspace.workdir,
+            "sessions",
+            self._session_id,
+            "mcps",
+        )
+
+    def _asset_dir(self, name: str) -> str:
+        """Return one session-installed MCP package directory."""
+        backend = self._workspace.get_backend()
+        return backend.join_path(self.assets_root, name)
+
+    def _asset_hash_path(self, name: str) -> str:
+        """Return the content-hash marker path for one installed package."""
+        backend = self._workspace.get_backend()
+        return backend.join_path(self._asset_dir(name), ".agentscope_asset_hash")
 
     async def _run(
         self,
@@ -165,6 +182,37 @@ class SessionMcporter:
             json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"),
         )
 
+    async def _install_asset(
+        self,
+        entry: FixedMCPEntry,
+    ) -> str:
+        """Install one asset-backed MCP package into the session workspace."""
+        if entry.asset is None:
+            raise KeyError(entry.name)
+
+        backend = self._workspace.get_backend()
+        target_dir = self._asset_dir(entry.asset.name)
+        marker_path = self._asset_hash_path(entry.asset.name)
+        if await backend.is_dir(target_dir) and await backend.file_exists(marker_path):
+            try:
+                current_hash = (
+                    await backend.read_file(marker_path)
+                ).decode("utf-8", errors="replace").strip()
+            except Exception:
+                current_hash = ""
+            if current_hash == entry.asset.content_hash:
+                return target_dir
+
+        if await backend.file_exists(target_dir):
+            await backend.delete_path(target_dir)
+        await backend.ensure_dir(self.assets_root)
+        await backend.upload_directory(entry.asset.dir, target_dir)
+        await backend.write_file(
+            marker_path,
+            entry.asset.content_hash.encode("utf-8"),
+        )
+        return target_dir
+
     async def _resolve_entry_client(
         self,
         entry: FixedMCPEntry,
@@ -174,13 +222,7 @@ class SessionMcporter:
         if entry.asset is None:
             raise KeyError(entry.name)
 
-        await sync_agent_mcp_asset(
-            self._workspace,
-            entry.asset.name,
-            entry.asset.dir,
-            entry.asset.content_hash,
-        )
-        mcp_dir = agent_mcp_asset_runtime_dir(self._workspace, entry.asset.name)
+        mcp_dir = await self._install_asset(entry)
         mapping = {
             "WORKSPACE_DIR": self._workspace.workdir,
             "MCP_DIR": mcp_dir,

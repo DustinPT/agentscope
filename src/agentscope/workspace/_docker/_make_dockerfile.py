@@ -20,16 +20,13 @@ from .._utils import _read_glob_helper_bytes
 # ── shared constants (also imported by _docker_workspace) ──────────
 
 DEFAULT_BASE_IMAGE = "python:3.11-slim"
-DEFAULT_GATEWAY_PORT = 5600
+DEFAULT_WORKSPACE_PORT = 5600
 
 CONTAINER_WORKDIR = "/workspace"
 CONTAINER_DATA_DIR = f"{CONTAINER_WORKDIR}/data"
-CONTAINER_SKILLS_DIR = f"{CONTAINER_WORKDIR}/skills"
 CONTAINER_SESSIONS_DIR = f"{CONTAINER_WORKDIR}/sessions"
-CONTAINER_MCP_FILE = f"{CONTAINER_WORKDIR}/.mcp"
 
-GATEWAY_HOME = "/root/.agentscope"
-GATEWAY_VENV = f"{GATEWAY_HOME}/.venv"
+AGENTSCOPE_HOME = "/root/.agentscope"
 
 IMAGE_REPO = "agentscope-workspace"
 
@@ -49,7 +46,7 @@ def _read_template(name: str) -> str:
 def render_dockerfile(
     *,
     base_image: str = DEFAULT_BASE_IMAGE,
-    gateway_home: str = GATEWAY_HOME,
+    agentscope_home: str = AGENTSCOPE_HOME,
     container_workdir: str = CONTAINER_WORKDIR,
     node_version: str | None = None,
 ) -> str:
@@ -67,7 +64,7 @@ def render_dockerfile(
 
     return _read_template(_DOCKERFILE_TEMPLATE).format(
         base_image=base_image,
-        gateway_home=gateway_home,
+        agentscope_home=agentscope_home,
         container_workdir=container_workdir,
         node_from_block=node_from_block,
         node_copy_block=node_copy_block,
@@ -100,7 +97,7 @@ def compute_image_tag(
 def prepare_build_context(
     *,
     base_image: str = DEFAULT_BASE_IMAGE,
-    gateway_home: str = GATEWAY_HOME,
+    agentscope_home: str = AGENTSCOPE_HOME,
     container_workdir: str = CONTAINER_WORKDIR,
     node_version: str | None = None,
     extra_pip: list[str] | None = None,
@@ -108,7 +105,7 @@ def prepare_build_context(
     """Assemble a temporary build context directory."""
     dockerfile_text = render_dockerfile(
         base_image=base_image,
-        gateway_home=gateway_home,
+        agentscope_home=agentscope_home,
         container_workdir=container_workdir,
         node_version=node_version,
     )

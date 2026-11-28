@@ -40,7 +40,6 @@ from agentscope._logging import logger
 from agentscope.mcp import MCPClient
 from agentscope.workspace import AgentWorkspaceContext, E2BWorkspace
 from agentscope.workspace._e2b._bootstrap import (
-    DEFAULT_GATEWAY_PORT,
     DEFAULT_TEMPLATE,
     DEFAULT_TIMEOUT,
 )
@@ -65,7 +64,6 @@ class E2BWorkspaceManager(WorkspaceManagerBase):
         api_key: str = "",
         domain: str = "",
         timeout_seconds: int = DEFAULT_TIMEOUT,
-        gateway_port: int = DEFAULT_GATEWAY_PORT,
         env: dict[str, str] | None = None,
         sandbox_metadata: dict[str, str] | None = None,
         extra_pip: list[str] | None = None,
@@ -88,9 +86,6 @@ class E2BWorkspaceManager(WorkspaceManagerBase):
             timeout_seconds (`int`, defaults to `DEFAULT_TIMEOUT`):
                 Sandbox keep-alive timeout passed to
                 ``AsyncSandbox.create`` / ``AsyncSandbox.connect``.
-            gateway_port (`int`, defaults to `DEFAULT_GATEWAY_PORT`):
-                Legacy field kept for config compatibility. E2B
-                workspaces no longer expose an MCP gateway port.
             env (`dict[str, str] | None`, optional):
                 Environment variables baked into the sandbox at
                 create time.
@@ -118,7 +113,6 @@ class E2BWorkspaceManager(WorkspaceManagerBase):
         self._api_key = api_key
         self._domain = domain
         self._timeout_seconds = timeout_seconds
-        self._gateway_port = gateway_port
         self._env = dict(env or {})
         self._sandbox_metadata = dict(sandbox_metadata or {})
         self._extra_pip = list(extra_pip or [])
@@ -174,7 +168,6 @@ class E2BWorkspaceManager(WorkspaceManagerBase):
             api_key=self._api_key,
             domain=self._domain,
             timeout_seconds=self._timeout_seconds,
-            gateway_port=self._gateway_port,
             env=self._env,
             sandbox_metadata=self._metadata_for(user_id, agent_id),
             extra_pip=self._extra_pip,

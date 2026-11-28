@@ -1,43 +1,25 @@
 # -*- coding: utf-8 -*-
 """E2BWorkspace — sandboxed workspace backed by an E2B cloud sandbox."""
 import asyncio
-import base64
-import hashlib
 import json
-import mimetypes
 import os
-import posixpath
 import shlex
 import uuid
-from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 
-from pydantic import AnyUrl
-
 from ..._logging import logger
-from ...message import (
-    Base64Source,
-    DataBlock,
-    Msg,
-    TextBlock,
-    ToolResultBlock,
-    URLSource,
-)
 from ...tool import ToolBase
 from .._base import WorkspaceBase
-from .._skill_index import SkillIndexMixin
 from .._utils import (
     DEFAULT_WORKSPACE_INSTRUCTIONS,
     _read_glob_helper_bytes,
 )
 from ._bootstrap import (
-    DEFAULT_GATEWAY_PORT,
+    AGENTSCOPE_HOME,
     DEFAULT_TEMPLATE,
     DEFAULT_TIMEOUT,
-    GATEWAY_HOME,
     METADATA_WORKSPACE_ID_KEY,
-    SANDBOX_AGENTS_DIR,
     SANDBOX_DATA_DIR,
     SANDBOX_SESSIONS_DIR,
     SANDBOX_WORKDIR,
@@ -75,7 +57,7 @@ class _ExecResult:
 # ── the workspace ──────────────────────────────────────────────────
 
 
-class E2BWorkspace(SkillIndexMixin, WorkspaceBase):
+class E2BWorkspace(WorkspaceBase):
     """Workspace backed by an E2B cloud sandbox.
     """
 
@@ -87,7 +69,6 @@ class E2BWorkspace(SkillIndexMixin, WorkspaceBase):
         api_key: str = "",
         domain: str = "",
         timeout_seconds: int = DEFAULT_TIMEOUT,
-        gateway_port: int = DEFAULT_GATEWAY_PORT,
         env: dict[str, str] | None = None,
         sandbox_metadata: dict[str, str] | None = None,
         extra_pip: list[str] | None = None,
@@ -115,9 +96,6 @@ class E2BWorkspace(SkillIndexMixin, WorkspaceBase):
             timeout_seconds (`int`, defaults to `DEFAULT_TIMEOUT`):
                 Sandbox keep-alive timeout passed to ``create`` /
                 ``connect``.
-            gateway_port (`int`, defaults to `DEFAULT_GATEWAY_PORT`):
-                Legacy field kept for config compatibility. E2B
-                workspaces no longer expose an MCP gateway port.
             env (`dict[str, str] | None`, optional):
                 Environment variables baked into the sandbox at
                 create time (``envs`` parameter on the SDK side).
@@ -140,7 +118,6 @@ class E2BWorkspace(SkillIndexMixin, WorkspaceBase):
         self.api_key = api_key
         self.domain = domain
         self.timeout_seconds = timeout_seconds
-        self.gateway_port = gateway_port
         self.env: dict[str, str] = dict(env or {})
         self.sandbox_metadata: dict[str, str] = dict(sandbox_metadata or {})
         self.extra_pip: list[str] = list(extra_pip or [])
@@ -152,7 +129,6 @@ class E2BWorkspace(SkillIndexMixin, WorkspaceBase):
         # ── runtime state ───────────────────────────────────────
         self._sandbox: Any = None  # e2b.AsyncSandbox
         self._mcp_lock = asyncio.Lock()
-        self._skill_lock = asyncio.Lock()
 
     # ── lifecycle ───────────────────────────────────────────────
 
@@ -200,13 +176,12 @@ class E2BWorkspace(SkillIndexMixin, WorkspaceBase):
     async def reset(self) -> None:
         """Return the workspace to an empty state.
 
-        Wipes ``agents/``, ``sessions/``, ``data/``, and ``projects/``.
+        Wipes ``sessions/``, ``data/``, and ``projects/``.
         """
-        async with self._mcp_lock, self._skill_lock:
+        async with self._mcp_lock:
             paths = [
                 SANDBOX_SESSIONS_DIR,
                 SANDBOX_DATA_DIR,
-                SANDBOX_AGENTS_DIR,
                 f"{SANDBOX_WORKDIR}/projects",
             ]
             await self._exec(
@@ -247,35 +222,7 @@ class E2BWorkspace(SkillIndexMixin, WorkspaceBase):
     @property
     def _glob_helper_path(self) -> str | None:
         """Path of the standalone glob helper inside the sandbox."""
-        return f"{GATEWAY_HOME}/_glob_helper.py"
-
-    def _default_agent_id(self) -> str:
-        """Fallback namespace for direct workspace usage."""
-        return self.workspace_id
-
-    def _agent_resource_root(self, agent_id: str) -> str:
-        """Return the sandbox-side agent resource root."""
-        return posixpath.join(SANDBOX_AGENTS_DIR, agent_id)
-
-    def _agent_skills_dir(self, agent_id: str) -> str:
-        """Return the sandbox-side agent skills directory."""
-        return posixpath.join(self._agent_resource_root(agent_id), "skills")
-
-    def _agent_mcps_dir(self, agent_id: str) -> str:
-        """Return the sandbox-side agent MCP asset directory."""
-        return posixpath.join(self._agent_resource_root(agent_id), "mcps")
-
-    def _agent_mcp_file(self, agent_id: str) -> str:
-        """Return the sandbox-side ``.mcp`` file for one agent."""
-        return posixpath.join(self._agent_resource_root(agent_id), ".mcp")
-
-    async def _ensure_agent_dirs(self, agent_id: str) -> None:
-        """Ensure the sandbox contains the agent-scoped directories."""
-        await self._exec(
-            "mkdir -p "
-            f"{shlex.quote(self._agent_skills_dir(agent_id))} "
-            f"{shlex.quote(self._agent_mcps_dir(agent_id))}",
-        )
+        return f"{AGENTSCOPE_HOME}/_glob_helper.py"
 
     # ── tool / MCP / skill discovery ────────────────────────────
 
@@ -283,176 +230,7 @@ class E2BWorkspace(SkillIndexMixin, WorkspaceBase):
         """Built-in tools exposed by the workspace itself."""
         return await super().list_tools()
 
-    # ── dynamic skill management ────────────────────────────────
-
-    async def sync_mcp_asset(
-        self,
-        name: str,
-        source_dir: str,
-        content_hash: str,
-    ) -> tuple[str, bool]:
-        """Sync an MCP asset for the direct-use default agent namespace."""
-        return await self._sync_agent_mcp_asset(
-            self._default_agent_id(),
-            name,
-            source_dir,
-            content_hash,
-        )
-
-    async def _sync_agent_mcp_asset(
-        self,
-        agent_id: str,
-        name: str,
-        source_dir: str,
-        content_hash: str,
-    ) -> tuple[str, bool]:
-        """Upload one MCP asset directory into ``mcps/`` inside the sandbox."""
-        target_root = self._agent_mcps_dir(agent_id)
-        target_dir = f"{target_root}/{name}"
-        marker_path = f"{target_dir}/.agentscope_asset_hash"
-        async with self._mcp_lock:
-            await self._exec(f"mkdir -p {shlex.quote(target_root)}")
-            try:
-                existing_hash = (
-                    await self._sandbox.files.read(marker_path)
-                ).decode().strip()
-                if existing_hash == content_hash:
-                    return target_dir, False
-            except Exception:
-                pass
-            await self._exec(f"rm -rf {shlex.quote(target_dir)}")
-            for root, _dirs, files in os.walk(source_dir):
-                for fname in files:
-                    local = os.path.join(root, fname)
-                    rel = os.path.relpath(local, source_dir)
-                    remote = f"{target_dir}/{rel}"
-                    with open(local, "rb") as f:
-                        data = f.read()
-                    await self._sandbox.files.write(remote, data)
-            await self._sandbox.files.write(
-                marker_path,
-                content_hash.encode("utf-8"),
-            )
-        return target_dir, True
-
-    async def remove_mcp_asset(self, name: str) -> None:
-        """Remove an MCP asset from the direct-use default agent namespace."""
-        await self._remove_agent_mcp_asset(self._default_agent_id(), name)
-
-    async def _remove_agent_mcp_asset(
-        self,
-        agent_id: str,
-        name: str,
-    ) -> None:
-        """Delete one MCP asset directory from ``mcps/``."""
-        result = await self._exec(
-            f"rm -rf {shlex.quote(f'{self._agent_mcps_dir(agent_id)}/{name}')}",
-        )
-        if not result.ok():
-            raise RuntimeError(
-                f"Failed to remove MCP asset {name!r}: "
-                f"{result.stderr.decode(errors='replace')}",
-            )
-
-    async def list_mcp_asset_names(self) -> list[str]:
-        """List MCP assets for the direct-use default agent namespace."""
-        return await self._list_agent_mcp_asset_names(
-            self._default_agent_id(),
-        )
-
-    async def _list_agent_mcp_asset_names(
-        self,
-        agent_id: str,
-    ) -> list[str]:
-        """List MCP asset directory names from ``mcps/``."""
-        result = await self._exec(
-            f"ls -1 {shlex.quote(self._agent_mcps_dir(agent_id))} 2>/dev/null || true",
-        )
-        if not result.ok():
-            return []
-        return sorted(
-            line.strip()
-            for line in result.stdout.decode(errors="replace").splitlines()
-            if line.strip()
-        )
-
     # ── offload ─────────────────────────────────────────────────
-
-    async def offload_context(
-        self,
-        session_id: str,
-        msgs: list[Msg],
-    ) -> str:
-        """Persist a batch of messages as JSONL inside the sandbox.
-
-        Same shape as :meth:`DockerWorkspace.offload_context`: each
-        :class:`Msg` becomes a line; inline base64 :class:`DataBlock`
-        payloads are extracted into ``data/`` and replaced with
-        ``file://`` URL blocks.
-        """
-        base = f"{SANDBOX_SESSIONS_DIR}/{session_id}"
-        path = f"{base}/context.jsonl"
-
-        copied = deepcopy(msgs)
-        lines: list[str] = []
-        for msg in copied:
-            if not isinstance(msg.content, str):
-                content = []
-                for block in msg.content:
-                    if isinstance(block, DataBlock) and isinstance(
-                        block.source,
-                        Base64Source,
-                    ):
-                        block = await self._offload_data_block(block)
-                    content.append(block)
-                msg.content = content
-            lines.append(msg.model_dump_json())
-
-        await self._exec(f"mkdir -p {shlex.quote(base)}")
-        existing = b""
-        try:
-            existing = await self._read(path)
-        except FileNotFoundError:
-            pass
-        await self._sandbox.files.write(
-            path,
-            existing + ("\n".join(lines) + "\n").encode("utf-8"),
-        )
-        return path
-
-    async def offload_tool_result(
-        self,
-        session_id: str,
-        tool_result: ToolResultBlock,
-    ) -> str:
-        """Persist a single tool result as a flat text file."""
-        base = f"{SANDBOX_SESSIONS_DIR}/{session_id}"
-        path = f"{base}/tool_result-{tool_result.id}.txt"
-
-        parts: list[str] = []
-        if isinstance(tool_result.output, str):
-            parts.append(tool_result.output)
-        else:
-            for block in tool_result.output:
-                if isinstance(block, TextBlock):
-                    parts.append(block.text)
-                elif isinstance(block, DataBlock):
-                    if isinstance(block.source, Base64Source):
-                        d = await self._offload_data_block(block)
-                        url = str(d.source.url)
-                    else:
-                        url = str(block.source.url)
-                    parts.append(
-                        f"<data url='{url}' name='{block.name}' "
-                        f"media_type='{block.source.media_type}'/>",
-                    )
-
-        await self._exec(f"mkdir -p {shlex.quote(base)}")
-        await self._sandbox.files.write(
-            path,
-            "".join(parts).encode("utf-8"),
-        )
-        return path
 
     # ── internals: sandbox attach / create ─────────────────────
 
@@ -602,7 +380,7 @@ class E2BWorkspace(SkillIndexMixin, WorkspaceBase):
                 )
 
         await self._sandbox.files.write(
-            f"{GATEWAY_HOME}/_glob_helper.py",
+            f"{AGENTSCOPE_HOME}/_glob_helper.py",
             _read_glob_helper_bytes(),
         )
 
@@ -669,32 +447,3 @@ class E2BWorkspace(SkillIndexMixin, WorkspaceBase):
                 f"not found in sandbox: {path}",
             ) from exc
         return bytes(data)
-
-    # ── internals: data offload ────────────────────────────────
-
-    async def _offload_data_block(self, block: DataBlock) -> DataBlock:
-        """Persist a base64 :class:`DataBlock` under ``data/``.
-
-        Mirrors :meth:`DockerWorkspace._offload_data_block` exactly,
-        only the I/O primitive differs. Hashing the *base64* text
-        rather than decoded bytes keeps the key short-circuit: a
-        repeat offload of the same block writes the same file.
-        """
-        if not isinstance(block.source, Base64Source):
-            return block
-        h = hashlib.sha256(block.source.data.encode()).hexdigest()
-        ext = mimetypes.guess_extension(block.source.media_type) or ".bin"
-        path = f"{SANDBOX_DATA_DIR}/{h}{ext}"
-        await self._exec(f"mkdir -p {shlex.quote(SANDBOX_DATA_DIR)}")
-        await self._sandbox.files.write(
-            path,
-            base64.b64decode(block.source.data),
-        )
-        return DataBlock(
-            id=block.id,
-            name=block.name,
-            source=URLSource(
-                url=AnyUrl(f"file://{path}"),
-                media_type=block.source.media_type,
-            ),
-        )

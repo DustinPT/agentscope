@@ -20,6 +20,25 @@ _SKIP_REASON = "E2B_API_KEY environment variable is not set"
 # ── lifecycle tests ────────────────────────────────────────────────
 
 
+class TestE2BWorkspacePublicSurface(IsolatedAsyncioTestCase):
+    """E2BWorkspace should not expose offload methods directly."""
+
+    async def test_workspace_has_no_legacy_methods(self) -> None:
+        workspace = E2BWorkspace(api_key="test-key")
+        self.assertFalse(hasattr(workspace, "offload_context"))
+        self.assertFalse(hasattr(workspace, "offload_tool_result"))
+        self.assertFalse(hasattr(workspace, "list_skills"))
+        self.assertFalse(hasattr(workspace, "add_skill"))
+        self.assertFalse(hasattr(workspace, "remove_skill"))
+        self.assertFalse(hasattr(workspace, "_list_agent_mcps"))
+        self.assertFalse(hasattr(workspace, "_add_agent_mcp"))
+        self.assertFalse(hasattr(workspace, "_remove_agent_mcp"))
+        self.assertFalse(hasattr(workspace, "_reconnect_agent_mcp"))
+        self.assertFalse(hasattr(workspace, "sync_mcp_asset"))
+        self.assertFalse(hasattr(workspace, "remove_mcp_asset"))
+        self.assertFalse(hasattr(workspace, "list_mcp_asset_names"))
+
+
 @unittest.skipUnless(_E2B_API_KEY, _SKIP_REASON)
 class TestE2BWorkspaceLifecycle(IsolatedAsyncioTestCase):
     """Test cases for E2BWorkspace lifecycle.

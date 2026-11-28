@@ -64,7 +64,7 @@ class CreateAgentRequest(BaseModel):
     )
     mcps: list[MCPClient] = Field(
         default_factory=list,
-        description="Workspace MCP servers shared by this agent.",
+        description="Fixed MCP server definitions disclosed to this agent.",
     )
 
 
@@ -124,7 +124,7 @@ class UpdateAgentRequest(BaseModel):
     )
     mcps: list[MCPClient] | None = Field(
         default=None,
-        description="Workspace MCP servers shared by this agent.",
+        description="Fixed MCP server definitions disclosed to this agent.",
     )
 
 

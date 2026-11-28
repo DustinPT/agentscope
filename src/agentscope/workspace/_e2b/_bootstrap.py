@@ -7,20 +7,15 @@ from ..._logging import logger
 
 DEFAULT_TEMPLATE = "base"
 DEFAULT_TIMEOUT = 300
-DEFAULT_GATEWAY_PORT = 5600
+DEFAULT_WORKSPACE_PORT = 5600
 
 SANDBOX_USER_HOME = "/home/user"
 
 SANDBOX_WORKDIR = f"{SANDBOX_USER_HOME}/workspace"
 SANDBOX_DATA_DIR = f"{SANDBOX_WORKDIR}/data"
-SANDBOX_AGENTS_DIR = f"{SANDBOX_WORKDIR}/agents"
-SANDBOX_MCPS_DIR = f"{SANDBOX_WORKDIR}/mcps"
-SANDBOX_SKILLS_DIR = f"{SANDBOX_WORKDIR}/skills"
 SANDBOX_SESSIONS_DIR = f"{SANDBOX_WORKDIR}/sessions"
-SANDBOX_MCP_FILE = f"{SANDBOX_WORKDIR}/.mcp"
 
-GATEWAY_HOME = f"{SANDBOX_USER_HOME}/.agentscope"
-GATEWAY_VENV = f"{GATEWAY_HOME}/.venv"
+AGENTSCOPE_HOME = f"{SANDBOX_USER_HOME}/.agentscope"
 
 UV_BIN = f"{SANDBOX_USER_HOME}/.local/bin/uv"
 NODE_HOME = f"{SANDBOX_USER_HOME}/.local/node"
@@ -31,8 +26,8 @@ METADATA_WORKSPACE_ID_KEY = "agentscope.workspace.id"
 def bootstrap_commands() -> list[str]:
     """Return the shell commands to provision a fresh E2B sandbox."""
     return [
-        f"mkdir -p {SANDBOX_DATA_DIR} {SANDBOX_AGENTS_DIR} "
-        f"{SANDBOX_SESSIONS_DIR} {GATEWAY_HOME} {SANDBOX_USER_HOME}/.local/bin",
+        f"mkdir -p {SANDBOX_DATA_DIR} "
+        f"{SANDBOX_SESSIONS_DIR} {AGENTSCOPE_HOME} {SANDBOX_USER_HOME}/.local/bin",
         "if ! command -v node >/dev/null 2>&1; then "
         "NODE_DIST=$(curl -fsSL https://nodejs.org/dist/latest-v24.x/SHASUMS256.txt "
         "| awk '/linux-x64.tar.xz$/ {print $2; exit}') && "

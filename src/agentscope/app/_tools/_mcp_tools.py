@@ -146,7 +146,7 @@ class UseMCP(_BaseSessionMCPTool):
 
     name = "use_mcp"
     description = (
-        "Enable a fixed MCP server for the current session and return the "
+        "Install and enable a fixed MCP server for the current session, then return the "
         "tools it exposes. Before calling one of those tools, use "
         "`read_mcp_tool_schema` to inspect its parameters."
     )

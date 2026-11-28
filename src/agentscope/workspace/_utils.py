@@ -23,11 +23,9 @@ workspace at {workdir} with the following structure:
 
 ```
 {workdir}
-├── agents/      # per-agent MCP / skill / asset directories — system-managed
-├── data/        # offloaded multimodal files (images, etc.) — system-managed
 ├── projects/    # task or project directories you create and maintain
 ├── scratch/     # disposable experiments and temporary files you manage
-└── sessions/    # offloaded session context and tool results — system-managed
+└── sessions/    # per-session runtime files — system-managed
 ```
 
 This workspace is your personal working environment. You are responsible for \

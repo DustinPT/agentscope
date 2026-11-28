@@ -25,7 +25,7 @@ class _DownloadSkillParams(ParamsBase):
 
 
 class DownloadSkill(ToolBase):
-    """Download a user-owned skill to the current workspace skills directory."""
+    """Download a user-owned skill as a local directory for inspection."""
 
     name = "DownloadSkill"
     description = (

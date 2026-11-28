@@ -1,52 +1,29 @@
 # -*- coding: utf-8 -*-
 """DockerWorkspace — sandboxed workspace backed by a Docker container."""
 import asyncio
-import base64
-import hashlib
-import io
 import json
-import mimetypes
 import os
-import posixpath
 import shlex
 import shutil
 import sys
-import tarfile
 import time
 import uuid
-from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 
-from pydantic import AnyUrl
-
 from ..._logging import logger
-from ...message import (
-    Base64Source,
-    DataBlock,
-    Msg,
-    TextBlock,
-    ToolResultBlock,
-    URLSource,
-)
 from ...tool import ToolBase
 from .._base import WorkspaceBase
-from .._skill_index import SkillIndexMixin
 from .._utils import DEFAULT_WORKSPACE_INSTRUCTIONS
 from ._docker_backend import DockerBackend
 from ._make_dockerfile import (
+    AGENTSCOPE_HOME,
     CONTAINER_DATA_DIR,
     CONTAINER_SESSIONS_DIR,
     CONTAINER_WORKDIR,
     DEFAULT_BASE_IMAGE,
-    DEFAULT_GATEWAY_PORT,
-    GATEWAY_HOME,
     prepare_build_context,
 )
-
-CONTAINER_AGENTS_DIR = f"{CONTAINER_WORKDIR}/agents"
-
-
 
 # ── small helpers ──────────────────────────────────────────────────
 
@@ -77,7 +54,7 @@ class _ExecResult:
 # ── the workspace ──────────────────────────────────────────────────
 
 
-class DockerWorkspace(SkillIndexMixin, WorkspaceBase):
+class DockerWorkspace(WorkspaceBase):
     """Workspace backed by a Docker container.
     """
 
@@ -89,7 +66,6 @@ class DockerWorkspace(SkillIndexMixin, WorkspaceBase):
         host_workdir: str | None = None,
         node_version: str | None = "24",
         extra_pip: list[str] | None = None,
-        gateway_port: int = DEFAULT_GATEWAY_PORT,
         env: dict[str, str] | None = None,
         instructions: str = DEFAULT_WORKSPACE_INSTRUCTIONS,
         **kwargs: Any,
@@ -117,8 +93,7 @@ class DockerWorkspace(SkillIndexMixin, WorkspaceBase):
                 ephemeral — files written under ``/workspace`` live
                 only in the container's writable layer and are lost
                 on :meth:`close`. When set, the directory is created
-                on demand and the ``.mcp`` / ``skills/`` /
-                ``sessions/`` / ``data/`` layout is mirrored
+                on demand and the ``sessions/`` layout is mirrored
                 host-side.
             node_version (`str | None`, optional):
                 Major Node.js version to bake into the image (e.g.
@@ -126,9 +101,6 @@ class DockerWorkspace(SkillIndexMixin, WorkspaceBase):
             extra_pip (`list[str] | None`, optional):
                 Extra Python packages to install into the container's
                 workspace venv at image-build time.
-            gateway_port (`int`, defaults to `DEFAULT_GATEWAY_PORT`):
-                Legacy field kept for config compatibility. Docker
-                workspaces no longer expose an MCP gateway port.
             env (`dict[str, str] | None`, optional):
                 Environment variables to set inside the container.
             instructions (`str`, defaults to `_DEFAULT_INSTRUCTIONS`):
@@ -153,7 +125,6 @@ class DockerWorkspace(SkillIndexMixin, WorkspaceBase):
         self.host_workdir = host_workdir
         self.node_version = node_version
         self.extra_pip: list[str] = list(extra_pip or [])
-        self.gateway_port = gateway_port
         self.env: dict[str, str] = dict(env or {})
         self.instructions = instructions.format(
             backend="Docker-based",
@@ -165,7 +136,6 @@ class DockerWorkspace(SkillIndexMixin, WorkspaceBase):
         self._container: Any = None
         self._image_tag: str = ""
         self._mcp_lock = asyncio.Lock()
-        self._skill_lock = asyncio.Lock()
 
     # ── lifecycle ───────────────────────────────────────────────
 
@@ -200,13 +170,12 @@ class DockerWorkspace(SkillIndexMixin, WorkspaceBase):
     async def reset(self) -> None:
         """Return the workspace to an empty state.
 
-        Wipes ``agents/``, ``sessions/``, ``data/``, and ``projects/``.
+        Wipes ``sessions/``, ``data/``, and ``projects/``.
         """
-        async with self._mcp_lock, self._skill_lock:
+        async with self._mcp_lock:
             paths = [
                 CONTAINER_SESSIONS_DIR,
                 CONTAINER_DATA_DIR,
-                CONTAINER_AGENTS_DIR,
                 f"{CONTAINER_WORKDIR}/projects",
             ]
             await self._exec(
@@ -274,291 +243,13 @@ class DockerWorkspace(SkillIndexMixin, WorkspaceBase):
     @property
     def _glob_helper_path(self) -> str | None:
         """Path of the standalone glob helper inside the container."""
-        return f"{GATEWAY_HOME}/_glob_helper.py"
-
-    def _default_agent_id(self) -> str:
-        """Fallback namespace for direct workspace usage."""
-        return self.workspace_id
-
-    def _agent_resource_root(self, agent_id: str) -> str:
-        """Return the container-side agent resource root."""
-        return posixpath.join(CONTAINER_AGENTS_DIR, agent_id)
-
-    def _agent_skills_dir(self, agent_id: str) -> str:
-        """Return the container-side agent skills directory."""
-        return posixpath.join(self._agent_resource_root(agent_id), "skills")
-
-    def _agent_mcps_dir(self, agent_id: str) -> str:
-        """Return the container-side agent MCP asset directory."""
-        return posixpath.join(self._agent_resource_root(agent_id), "mcps")
-
-    def _host_agent_resource_root(self, agent_id: str) -> str | None:
-        """Return the host-side agent resource root when bind-mounted."""
-        if self.host_workdir is None:
-            return None
-        return os.path.join(self.host_workdir, "agents", agent_id)
-
-    def _host_agent_mcps_dir(self, agent_id: str) -> str | None:
-        """Return the host-side MCP asset directory for one agent."""
-        root = self._host_agent_resource_root(agent_id)
-        if root is None:
-            return None
-        return os.path.join(root, "mcps")
-
-    async def _ensure_agent_dirs(self, agent_id: str) -> None:
-        """Ensure the shared runtime has the agent-scoped directories."""
-        await self._exec(
-            "mkdir -p "
-            f"{shlex.quote(self._agent_skills_dir(agent_id))} "
-            f"{shlex.quote(self._agent_mcps_dir(agent_id))}",
-        )
-        root = self._host_agent_resource_root(agent_id)
-        if root is not None:
-            os.makedirs(os.path.join(root, "skills"), exist_ok=True)
-            os.makedirs(os.path.join(root, "mcps"), exist_ok=True)
+        return f"{AGENTSCOPE_HOME}/_glob_helper.py"
 
     # ── tool / MCP / skill discovery ────────────────────────────
 
     async def list_tools(self) -> list[ToolBase]:
         """Built-in tools exposed by the workspace itself."""
         return await super().list_tools()
-
-    # ── dynamic skill management ────────────────────────────────
-
-    async def sync_mcp_asset(
-        self,
-        name: str,
-        source_dir: str,
-        content_hash: str,
-    ) -> tuple[str, bool]:
-        """Sync an MCP asset for the direct-use default agent namespace."""
-        return await self._sync_agent_mcp_asset(
-            self._default_agent_id(),
-            name,
-            source_dir,
-            content_hash,
-        )
-
-    async def _sync_agent_mcp_asset(
-        self,
-        agent_id: str,
-        name: str,
-        source_dir: str,
-        content_hash: str,
-    ) -> tuple[str, bool]:
-        """Copy one MCP asset directory into ``mcps/`` inside the container."""
-        target_root = self._agent_mcps_dir(agent_id)
-        target_dir = f"{target_root}/{name}"
-        marker_name = ".agentscope_asset_hash"
-        marker_path = f"{target_dir}/{marker_name}"
-        async with self._mcp_lock:
-            await self._exec(f"mkdir -p {shlex.quote(target_root)}")
-            host_mcps_dir = self._host_agent_mcps_dir(agent_id)
-            if host_mcps_dir is not None:
-                host_target_dir = os.path.join(host_mcps_dir, name)
-                host_marker_path = os.path.join(host_target_dir, marker_name)
-                os.makedirs(host_mcps_dir, exist_ok=True)
-                if os.path.isdir(host_target_dir) and os.path.isfile(host_marker_path):
-                    with open(host_marker_path, encoding="utf-8") as f:
-                        existing_hash = f.read().strip()
-                    if existing_hash == content_hash:
-                        return target_dir, False
-                if os.path.isdir(host_target_dir):
-                    shutil.rmtree(host_target_dir, ignore_errors=True)
-                shutil.copytree(source_dir, host_target_dir)
-                with open(host_marker_path, "w", encoding="utf-8") as f:
-                    f.write(content_hash)
-                return target_dir, True
-
-            result = await self._exec(
-                f"cat {shlex.quote(marker_path)} 2>/dev/null || true",
-            )
-            existing_hash = result.stdout.decode(errors="replace").strip()
-            if existing_hash == content_hash:
-                return target_dir, False
-            await self._exec(f"rm -rf {shlex.quote(target_dir)}")
-
-            buf = io.BytesIO()
-            with tarfile.open(fileobj=buf, mode="w") as tf:
-                for root, _dirs, files in os.walk(source_dir):
-                    for file_name in files:
-                        abs_path = os.path.join(root, file_name)
-                        rel_path = os.path.relpath(abs_path, source_dir)
-                        tar_path = posixpath.join(name, rel_path.replace(os.sep, "/"))
-                        tf.add(abs_path, arcname=tar_path, recursive=False)
-            await self._container.put_archive(
-                target_root,
-                buf.getvalue(),
-            )
-            await self._exec(
-                f"printf %s {shlex.quote(content_hash)} > {shlex.quote(marker_path)}",
-            )
-        return target_dir, True
-
-    async def remove_mcp_asset(self, name: str) -> None:
-        """Remove an MCP asset from the direct-use default agent namespace."""
-        await self._remove_agent_mcp_asset(self._default_agent_id(), name)
-
-    async def _remove_agent_mcp_asset(
-        self,
-        agent_id: str,
-        name: str,
-    ) -> None:
-        """Delete one MCP asset directory from ``mcps/``."""
-        target_dir = f"{self._agent_mcps_dir(agent_id)}/{name}"
-        async with self._mcp_lock:
-            result = await self._exec(f"rm -rf {shlex.quote(target_dir)}")
-            if not result.ok():
-                raise RuntimeError(
-                    f"Failed to remove MCP asset {name!r}: "
-                    f"{result.stderr.decode(errors='replace')}",
-                )
-            host_mcps_dir = self._host_agent_mcps_dir(agent_id)
-            if host_mcps_dir is not None:
-                shutil.rmtree(
-                    os.path.join(host_mcps_dir, name),
-                    ignore_errors=True,
-                )
-
-    async def list_mcp_asset_names(self) -> list[str]:
-        """List MCP assets for the direct-use default agent namespace."""
-        return await self._list_agent_mcp_asset_names(
-            self._default_agent_id(),
-        )
-
-    async def _list_agent_mcp_asset_names(
-        self,
-        agent_id: str,
-    ) -> list[str]:
-        """List MCP asset directory names from ``mcps/``."""
-        async with self._mcp_lock:
-            host_mcps_dir = self._host_agent_mcps_dir(agent_id)
-            if host_mcps_dir is not None:
-                if not os.path.isdir(host_mcps_dir):
-                    return []
-                return sorted(
-                    entry
-                    for entry in os.listdir(host_mcps_dir)
-                    if os.path.isdir(os.path.join(host_mcps_dir, entry))
-                )
-
-            result = await self._exec(
-                f"ls -1 {shlex.quote(self._agent_mcps_dir(agent_id))} 2>/dev/null || true",
-            )
-            if not result.ok():
-                return []
-            return sorted(
-                line.strip()
-                for line in result.stdout.decode(errors="replace").splitlines()
-                if line.strip()
-            )
-
-    # ── offload ─────────────────────────────────────────────────
-
-    async def offload_context(
-        self,
-        session_id: str,
-        msgs: list[Msg],
-    ) -> str:
-        """Persist a batch of messages as JSONL inside the container.
-
-        Each message is appended to
-        ``sessions/<session_id>/context.jsonl``.  Inline base64
-        :class:`DataBlock` payloads are extracted into the shared
-        ``data/`` directory and rewritten as ``file://`` URL blocks
-        before serialisation, keeping the JSONL line size bounded.
-
-        Args:
-            session_id (`str`):
-                Session-scope key used to partition offloaded files
-                (one subdirectory per session).
-            msgs (`list[Msg]`):
-                Messages to append.  Not mutated — a deep copy is
-                used internally so the caller's blocks remain
-                base64-inline.
-
-        Returns:
-            `str`:
-                The container-side path of the JSONL file that
-                received the new lines.
-        """
-        base = f"{CONTAINER_SESSIONS_DIR}/{session_id}"
-        path = f"{base}/context.jsonl"
-
-        copied = deepcopy(msgs)
-        lines: list[str] = []
-        for msg in copied:
-            if not isinstance(msg.content, str):
-                content = []
-                for block in msg.content:
-                    if isinstance(block, DataBlock) and isinstance(
-                        block.source,
-                        Base64Source,
-                    ):
-                        block = await self._offload_data_block(block)
-                    content.append(block)
-                msg.content = content
-            lines.append(msg.model_dump_json())
-
-        await self._exec(f"mkdir -p {shlex.quote(base)}")
-        existing = b""
-        try:
-            existing = await self._read(path)
-        except (FileNotFoundError, OSError):
-            pass
-        await self._write(
-            path,
-            existing + ("\n".join(lines) + "\n").encode("utf-8"),
-        )
-        return path
-
-    async def offload_tool_result(
-        self,
-        session_id: str,
-        tool_result: ToolResultBlock,
-    ) -> str:
-        """Persist a single tool result as a flat text file.
-
-        Writes ``sessions/<session_id>/tool_result-<id>.txt`` inside
-        the container.  Text blocks are concatenated verbatim;
-        :class:`DataBlock` items are emitted as
-        ``<data url='…' name='…' media_type='…'/>`` placeholders,
-        with inline base64 payloads first offloaded to ``data/``.
-
-        Args:
-            session_id (`str`):
-                Session-scope key used to partition offloaded files.
-            tool_result (`ToolResultBlock`):
-                The tool result block to persist.
-
-        Returns:
-            `str`:
-                The container-side path of the offloaded text file.
-        """
-        base = f"{CONTAINER_SESSIONS_DIR}/{session_id}"
-        path = f"{base}/tool_result-{tool_result.id}.txt"
-
-        parts: list[str] = []
-        if isinstance(tool_result.output, str):
-            parts.append(tool_result.output)
-        else:
-            for block in tool_result.output:
-                if isinstance(block, TextBlock):
-                    parts.append(block.text)
-                elif isinstance(block, DataBlock):
-                    if isinstance(block.source, Base64Source):
-                        d = await self._offload_data_block(block)
-                        url = str(d.source.url)
-                    else:
-                        url = str(block.source.url)
-                    parts.append(
-                        f"<data url='{url}' name='{block.name}' "
-                        f"media_type='{block.source.media_type}'/>",
-                    )
-
-        await self._exec(f"mkdir -p {shlex.quote(base)}")
-        await self._write(path, "".join(parts).encode("utf-8"))
-        return path
 
     # ── internals: image build ──────────────────────────────────
 
@@ -576,7 +267,7 @@ class DockerWorkspace(SkillIndexMixin, WorkspaceBase):
         """
         ctx_dir, tag, _ = prepare_build_context(
             base_image=self.base_image,
-            gateway_home=GATEWAY_HOME,
+            agentscope_home=AGENTSCOPE_HOME,
             container_workdir=CONTAINER_WORKDIR,
             node_version=self.node_version,
             extra_pip=self.extra_pip,
@@ -684,13 +375,8 @@ class DockerWorkspace(SkillIndexMixin, WorkspaceBase):
         await self._exec(
             "mkdir -p "
             f"{shlex.quote(CONTAINER_DATA_DIR)} "
-            f"{shlex.quote(CONTAINER_AGENTS_DIR)} "
             f"{shlex.quote(CONTAINER_SESSIONS_DIR)}",
         )
-
-    async def _seed_skills(self) -> None:
-        """Legacy helper kept for compatibility; seeding is agent-scoped."""
-        return
 
     # ── internals: container I/O ────────────────────────────────
 
@@ -841,39 +527,3 @@ class DockerWorkspace(SkillIndexMixin, WorkspaceBase):
             info.mtime = int(time.time())
             tf.addfile(info, io.BytesIO(data))
         await self._container.put_archive(parent, buf.getvalue())
-
-    # ── internals: data offload ────────────────────────────────
-
-    async def _offload_data_block(self, block: DataBlock) -> DataBlock:
-        """Persist a base64 :class:`DataBlock` under ``data/``.
-
-        The decoded payload is stored at
-        ``data/<sha256-of-original-base64>.<ext>``, where ``<ext>`` is
-        guessed from the block's media type.  Hashing the *base64*
-        text rather than the decoded bytes lets a second offload of
-        the same block short-circuit (same key, same file).
-
-        Args:
-            block: An inline-base64 data block.
-
-        Returns:
-            A new :class:`DataBlock` whose source is a ``file://``
-            URL pointing at the persisted file inside the container.
-            Blocks already backed by a :class:`URLSource` are returned
-            unchanged (nothing to persist).
-        """
-        if not isinstance(block.source, Base64Source):
-            return block
-        h = hashlib.sha256(block.source.data.encode()).hexdigest()
-        ext = mimetypes.guess_extension(block.source.media_type) or ".bin"
-        path = f"{CONTAINER_DATA_DIR}/{h}{ext}"
-        await self._exec(f"mkdir -p {shlex.quote(CONTAINER_DATA_DIR)}")
-        await self._write(path, base64.b64decode(block.source.data))
-        return DataBlock(
-            id=block.id,
-            name=block.name,
-            source=URLSource(
-                url=AnyUrl(f"file://{path}"),
-                media_type=block.source.media_type,
-            ),
-        )

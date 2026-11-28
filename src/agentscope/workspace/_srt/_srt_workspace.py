@@ -6,24 +6,10 @@ from __future__ import annotations
 import asyncio
 import os
 import shutil
-from typing import Any
 
 from .._local_workspace import LocalWorkspace
 from .._utils import DEFAULT_WORKSPACE_INSTRUCTIONS
 from ._srt_backend import SRTBackend
-
-_REMOVED_LEGACY_MCP_ATTRS = frozenset(
-    {
-        "list_mcps",
-        "add_mcp",
-        "remove_mcp",
-        "reconnect_mcp",
-        "_list_agent_mcps",
-        "_add_agent_mcp",
-        "_remove_agent_mcp",
-        "_reconnect_agent_mcp",
-    },
-)
 
 
 class SRTWorkspace(LocalWorkspace):
@@ -59,22 +45,13 @@ class SRTWorkspace(LocalWorkspace):
             "_sandbox_runtime_bridge.mjs",
         )
 
-    def __getattribute__(self, name: str) -> Any:
-        """Hide legacy direct-MCP methods inherited from LocalWorkspace."""
-        if name in _REMOVED_LEGACY_MCP_ATTRS:
-            raise AttributeError(
-                f"{type(self).__name__} no longer exposes {name}(). "
-                "Use the session-scoped mcporter flow instead.",
-            )
-        return super().__getattribute__(name)
-
     async def initialize(self) -> None:
         """Initialize the SRT-backed builtin-tool backend."""
         if self.is_alive:
             return
 
         os.makedirs(self.workdir, exist_ok=True)
-        for subdir in ("agents", "sessions", "data", "projects", "scratch"):
+        for subdir in ("sessions", "data", "projects", "scratch"):
             os.makedirs(os.path.join(self.workdir, subdir), exist_ok=True)
 
         if not os.path.isfile(self.srt_settings_path):

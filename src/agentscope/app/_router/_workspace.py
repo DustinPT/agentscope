@@ -24,6 +24,7 @@ from ..deps import (
 )
 from .._service import AgentAssetStore
 from .._service._fixed_mcp_catalog import FixedMCPCatalog
+from .._service._fixed_skill_catalog import FixedSkillCatalog
 from .._service._session_mcporter import (
     McporterCommandError,
     SessionMcporter,
@@ -32,6 +33,7 @@ from ..workspace_manager import WorkspaceManagerBase
 from ..storage import (
     AgentMCPAsset,
     AgentRecord,
+    AgentSkillAsset,
     SandboxGrantResourceType,
     SandboxGrantScope,
     SandboxOperation,
@@ -47,7 +49,6 @@ from ...skill import Skill
 from ...tool import DirEntry, LocalBackend
 from ...tool._builtin._read import Read
 from ...workspace import AgentWorkspaceContext, DockerBackend, E2BBackend, WorkspaceBase
-from ...workspace._context import list_agent_skills
 
 workspace_router = APIRouter(prefix="/workspace", tags=["workspace"])
 _DOWNLOAD_CHUNK_SIZE = 1024 * 1024
@@ -117,10 +118,21 @@ def _resolve_managed_mcp_assets(
     asset_store: AgentAssetStore,
     agent_record: AgentRecord,
 ) -> list[AgentMCPAsset]:
-    """Resolve managed MCP asset dirs to absolute local paths."""
+    """Resolve managed MCP package dirs to absolute local paths."""
     return [
         asset.model_copy(update={"dir": asset_store.resolve_dir(asset.dir)})
         for asset in agent_record.data.mcp_assets
+    ]
+
+
+def _resolve_managed_skill_assets(
+    asset_store: AgentAssetStore,
+    agent_record: AgentRecord,
+) -> list[AgentSkillAsset]:
+    """Resolve managed skill asset dirs to absolute local paths."""
+    return [
+        asset.model_copy(update={"dir": asset_store.resolve_dir(asset.dir)})
+        for asset in agent_record.data.skills
     ]
 
 
@@ -135,6 +147,18 @@ def _build_fixed_mcp_catalog(
         default_mcps=workspace_manager.get_default_mcps(),
         agent_mcps=agent_record.data.mcps,
         agent_mcp_assets=resolved_mcp_assets,
+    )
+
+
+def _build_fixed_skill_catalog(
+    *,
+    workspace_manager: WorkspaceManagerBase,
+    resolved_skills: list[AgentSkillAsset],
+) -> FixedSkillCatalog:
+    """Build the fixed skill catalog visible to one session."""
+    return FixedSkillCatalog.from_sources(
+        default_skill_paths=workspace_manager.get_default_skill_paths(),
+        agent_skills=resolved_skills,
     )
 
 
@@ -870,16 +894,31 @@ async def list_skills(
     user_id: str = Depends(get_current_user_id),
     storage: StorageBase = Depends(get_storage),
     workspace_manager: WorkspaceManagerBase = Depends(get_workspace_manager),
+    asset_store: AgentAssetStore = Depends(get_agent_asset_store),
 ) -> list[Skill]:
-    """Return all skills available in the session's workspace."""
-    _, workspace = await _resolve_agent_workspace(
+    """Return all fixed skills disclosed to the session."""
+    agent_record, _workspace = await _resolve_agent_workspace(
         user_id,
         agent_id,
         session_id,
         storage,
         workspace_manager,
     )
-    return await list_agent_skills(workspace)
+    resolved_skills = _resolve_managed_skill_assets(asset_store, agent_record)
+    catalog = _build_fixed_skill_catalog(
+        workspace_manager=workspace_manager,
+        resolved_skills=resolved_skills,
+    )
+    return [
+        Skill(
+            name=entry.name,
+            description=entry.description,
+            dir=entry.dir,
+            markdown="",
+            content_hash=entry.content_hash,
+        )
+        for entry in catalog.list_entries()
+    ]
 
 
 # ---------------------------------------------------------------------------

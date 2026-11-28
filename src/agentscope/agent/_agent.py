@@ -94,7 +94,7 @@ from ..permission import (
     PermissionEngine,
     PermissionDecision,
 )
-from ..workspace import Offloader
+from .._offload_protocol import Offloader
 from ..types import ReplyFinishedReason
 
 if TYPE_CHECKING:

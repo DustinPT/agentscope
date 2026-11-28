@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Fixed skill reader and installer tool."""
+"""Fixed skill reader tool."""
 
 from __future__ import annotations
 
@@ -12,20 +12,14 @@ from ...message import TextBlock, ToolResultState
 from ...permission import PermissionBehavior, PermissionContext, PermissionDecision
 from ...tool import ParamsBase, ToolBase, ToolChunk
 from ...workspace import AgentWorkspaceContext
-from ...workspace._context import (
-    add_agent_skill,
-    list_agent_skills,
-    remove_agent_skill,
-)
 from .._service._fixed_skill_catalog import FixedSkillCatalog
-from .._service._workspace_gate import wait_for_workspace
 
 
 class _SkillParams(ParamsBase):
     """Input schema for the fixed skill tool."""
 
     skill: str = Field(
-        description="Exact fixed skill name to inspect and install.",
+        description="Exact fixed skill name to inspect.",
         min_length=1,
     )
     relative_path: str = Field(
@@ -36,12 +30,12 @@ class _SkillParams(ParamsBase):
 
 
 class Skill(ToolBase):
-    """Read fixed skill files and install them into the workspace when ready."""
+    """Read fixed skill files disclosed to the current session."""
 
     name = "Skill"
     description = (
-        "Read a fixed skill file, usually SKILL.md, and try to install that "
-        "skill into the current workspace so it can be used locally."
+        "Read a fixed skill file, usually SKILL.md, from the current "
+        "session's disclosed skill catalog."
     )
     input_schema: dict[str, Any] = _SkillParams.model_json_schema()
     is_concurrency_safe: bool = False
@@ -58,7 +52,7 @@ class Skill(ToolBase):
         catalog: FixedSkillCatalog,
     ) -> None:
         super().__init__()
-        self._workspace = workspace
+        del workspace
         self._catalog = catalog
 
     async def check_permissions(
@@ -120,55 +114,11 @@ class Skill(ToolBase):
                 state=ToolResultState.ERROR,
             )
 
-        workspace_state = await wait_for_workspace(
-            self._workspace,
-            require_workspace=False,
-        )
         payload: dict[str, object] = {
             "skill": entry.name,
             "relative_path": display_path,
             "content": content,
-            "workspace_status": workspace_state.status,
-            "workspace_unavailable": not workspace_state.workspace_available,
-            "installed": False,
-            "cache_hit": None,
+            "source": entry.source,
+            "content_hash": entry.content_hash,
         }
-
-        if not workspace_state.workspace_available:
-            payload["message"] = (
-                workspace_state.last_error
-                or "Workspace is not available, so the skill was not installed."
-            )
-            return self._result(payload)
-
-        installed_by_name = {
-            item.name: item
-            for item in await list_agent_skills(self._workspace)
-        }
-        current = installed_by_name.get(entry.name)
-        if current is not None and current.content_hash == entry.content_hash:
-            payload["installed"] = True
-            payload["cache_hit"] = True
-            payload["install_dir"] = current.dir
-            return self._result(payload)
-
-        try:
-            if current is not None:
-                await remove_agent_skill(self._workspace, entry.name)
-            await add_agent_skill(self._workspace, entry.dir)
-            refreshed = {
-                item.name: item
-                for item in await list_agent_skills(self._workspace)
-            }
-            installed = refreshed.get(entry.name)
-            payload["installed"] = installed is not None
-            payload["cache_hit"] = False
-            payload["install_dir"] = installed.dir if installed is not None else None
-            if installed is None:
-                payload["message"] = (
-                    "Skill installation finished without a visible installed entry."
-                )
-            return self._result(payload)
-        except Exception as exc:  # noqa: BLE001
-            payload["message"] = f"Failed to install skill into workspace: {exc}"
-            return self._result(payload)
+        return self._result(payload)
