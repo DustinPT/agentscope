@@ -29,6 +29,7 @@ from ._builtin import (
     DirEntry,
     ExecResult,
     LocalBackend,
+    SSHBackend,
     ShellHandle,
     ShellSnapshot,
 )
@@ -65,6 +66,7 @@ __all__ = [
     # Builtin tools
     "BackendBase",
     "LocalBackend",
+    "SSHBackend",
     "DirEntry",
     "ExecResult",
     "ShellHandle",

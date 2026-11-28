@@ -18,6 +18,7 @@ from ._backend import (
     DirEntry,
     ExecResult,
     LocalBackend,
+    SSHBackend,
     ShellHandle,
     ShellSnapshot,
 )
@@ -56,6 +57,7 @@ __all__ = [
     "BackendBase",
     "DirEntry",
     "LocalBackend",
+    "SSHBackend",
     "ExecResult",
     "ShellHandle",
     "ShellSnapshot",

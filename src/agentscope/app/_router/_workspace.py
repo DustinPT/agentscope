@@ -48,7 +48,13 @@ from ...mcp import MCPClient
 from ...skill import Skill
 from ...tool import DirEntry, LocalBackend
 from ...tool._builtin._read import Read
-from ...workspace import AgentWorkspaceContext, DockerBackend, E2BBackend, WorkspaceBase
+from ...workspace import (
+    AgentWorkspaceContext,
+    DockerBackend,
+    E2BBackend,
+    SSHBackend,
+    WorkspaceBase,
+)
 
 workspace_router = APIRouter(prefix="/workspace", tags=["workspace"])
 _DOWNLOAD_CHUNK_SIZE = 1024 * 1024
@@ -792,7 +798,7 @@ async def _build_project_zip(
             allow_missing=allow_missing,
         )
         return zip_path, lambda: _cleanup_local_path(zip_path)
-    if isinstance(backend, (DockerBackend, E2BBackend)):
+    if isinstance(backend, (DockerBackend, E2BBackend, SSHBackend)):
         zip_path = await _build_remote_zip(
             workspace,
             source_path,

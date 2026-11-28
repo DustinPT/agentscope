@@ -8,6 +8,7 @@ import os
 import posixpath
 import shlex
 import signal
+import tempfile
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from types import ModuleType
@@ -623,3 +624,371 @@ class LocalBackend(BackendBase):
                 os.remove(path)
             except FileNotFoundError:
                 pass
+
+
+class SSHBackend(BackendBase):
+    """SSH-backed backend implementation for remote Linux workspaces."""
+
+    _path_module = posixpath
+
+    class _SSHShellHandle(ShellHandle):
+        """Buffered subprocess handle for SSH shell execution."""
+
+        def __init__(
+            self,
+            process: asyncio.subprocess.Process,
+            stdout_task: asyncio.Task[None],
+            stderr_task: asyncio.Task[None],
+            stdout_buffer: bytearray,
+            stderr_buffer: bytearray,
+        ) -> None:
+            self._process = process
+            self._stdout_task = stdout_task
+            self._stderr_task = stderr_task
+            self._stdout_buffer = stdout_buffer
+            self._stderr_buffer = stderr_buffer
+
+        def snapshot(self) -> ShellSnapshot:
+            return ShellSnapshot(
+                exit_code=self._process.returncode,
+                stdout=bytes(self._stdout_buffer),
+                stderr=bytes(self._stderr_buffer),
+            )
+
+        async def wait(
+            self,
+            timeout: float | None = None,
+        ) -> ExecResult | None:
+            try:
+                if timeout is None:
+                    await self._process.wait()
+                else:
+                    await asyncio.wait_for(self._process.wait(), timeout=timeout)
+            except asyncio.TimeoutError:
+                return None
+
+            await asyncio.gather(
+                self._stdout_task,
+                self._stderr_task,
+                return_exceptions=True,
+            )
+            snapshot = self.snapshot()
+            return ExecResult(
+                exit_code=snapshot.exit_code or 0,
+                stdout=snapshot.stdout,
+                stderr=snapshot.stderr,
+            )
+
+        async def terminate(self) -> None:
+            await _terminate_process(self._process)
+            await asyncio.gather(
+                self._stdout_task,
+                self._stderr_task,
+                return_exceptions=True,
+            )
+
+    def __init__(
+        self,
+        *,
+        ssh_target: str,
+        remote_root: str,
+        ssh_port: int | None = None,
+        ssh_config_path: str | None = None,
+        ssh_options: list[str] | None = None,
+    ) -> None:
+        self.ssh_target = ssh_target
+        self.remote_root = remote_root
+        self.ssh_port = ssh_port
+        self.ssh_config_path = ssh_config_path
+        self.ssh_options = list(ssh_options or [])
+
+    def _ssh_base_command(self) -> list[str]:
+        command = ["ssh"]
+        if self.ssh_config_path:
+            command.extend(["-F", self.ssh_config_path])
+        if self.ssh_port is not None:
+            command.extend(["-p", str(self.ssh_port)])
+        for option in self.ssh_options:
+            command.extend(["-o", option])
+        command.append(self.ssh_target)
+        return command
+
+    def _scp_base_command(self) -> list[str]:
+        command = ["scp"]
+        if self.ssh_config_path:
+            command.extend(["-F", self.ssh_config_path])
+        if self.ssh_port is not None:
+            command.extend(["-P", str(self.ssh_port)])
+        for option in self.ssh_options:
+            command.extend(["-o", option])
+        return command
+
+    def _build_remote_script(
+        self,
+        command: list[str],
+        *,
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
+    ) -> str:
+        fragments: list[str] = []
+        if cwd is not None:
+            fragments.append(f"cd {shlex.quote(cwd)}")
+        if env:
+            for key, value in env.items():
+                fragments.append(f"export {key}={shlex.quote(value)}")
+        fragments.append(shlex.join(command))
+        return " && ".join(fragments)
+
+    def _ssh_exec_command(
+        self,
+        command: list[str],
+        *,
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
+    ) -> list[str]:
+        script = self._build_remote_script(command, cwd=cwd, env=env)
+        return [*self._ssh_base_command(), "bash", "-lc", script]
+
+    async def _run_local_command(
+        self,
+        command: list[str],
+        *,
+        input_data: bytes | None = None,
+        timeout: float | None = None,
+    ) -> ExecResult:
+        kwargs = _subprocess_creation_kwargs()
+        if os.name != "nt":
+            kwargs["start_new_session"] = True
+
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *command,
+                stdin=asyncio.subprocess.PIPE if input_data is not None else None,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                **kwargs,
+            )
+        except (FileNotFoundError, NotADirectoryError, OSError) as exc:
+            return ExecResult(
+                exit_code=127,
+                stdout=b"",
+                stderr=str(exc).encode("utf-8"),
+            )
+
+        try:
+            if timeout is None:
+                stdout, stderr = await process.communicate(input_data)
+            else:
+                stdout, stderr = await asyncio.wait_for(
+                    process.communicate(input_data),
+                    timeout=timeout,
+                )
+        except asyncio.TimeoutError:
+            await _terminate_process(process)
+            return ExecResult(exit_code=-1, stdout=b"", stderr=b"timed out")
+
+        return ExecResult(
+            exit_code=process.returncode or 0,
+            stdout=stdout or b"",
+            stderr=stderr or b"",
+        )
+
+    @staticmethod
+    def _remote_spec(ssh_target: str, path: str) -> str:
+        return f"{ssh_target}:{path}"
+
+    async def exec_shell(
+        self,
+        command: list[str],
+        *,
+        cwd: str | None = None,
+        timeout: float | None = None,
+        env: dict[str, str] | None = None,
+    ) -> ExecResult:
+        return await self._run_local_command(
+            self._ssh_exec_command(command, cwd=cwd, env=env),
+            timeout=timeout,
+        )
+
+    async def start_shell(
+        self,
+        command: list[str],
+        *,
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
+    ) -> ShellHandle:
+        kwargs = _subprocess_creation_kwargs()
+        if os.name != "nt":
+            kwargs["start_new_session"] = True
+
+        process = await asyncio.create_subprocess_exec(
+            *self._ssh_exec_command(command, cwd=cwd, env=env),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            **kwargs,
+        )
+        stdout_buffer = bytearray()
+        stderr_buffer = bytearray()
+        stdout_task = asyncio.create_task(
+            LocalBackend._read_pipe(process.stdout, stdout_buffer),
+        )
+        stderr_task = asyncio.create_task(
+            LocalBackend._read_pipe(process.stderr, stderr_buffer),
+        )
+        return self._SSHShellHandle(
+            process=process,
+            stdout_task=stdout_task,
+            stderr_task=stderr_task,
+            stdout_buffer=stdout_buffer,
+            stderr_buffer=stderr_buffer,
+        )
+
+    async def read_file(self, path: str) -> bytes:
+        temp_fd, temp_path = tempfile.mkstemp(prefix="agentscope-ssh-read-")
+        os.close(temp_fd)
+        try:
+            result = await self._run_local_command(
+                [
+                    *self._scp_base_command(),
+                    self._remote_spec(self.ssh_target, path),
+                    temp_path,
+                ],
+            )
+            if not result.ok():
+                raise FileNotFoundError(
+                    result.stderr.decode("utf-8", errors="replace").strip()
+                    or f"failed to copy remote file: {path}",
+                )
+            async with aiofiles.open(temp_path, mode="rb") as file_obj:
+                return await file_obj.read()
+        finally:
+            try:
+                os.remove(temp_path)
+            except FileNotFoundError:
+                pass
+
+    async def write_file(self, path: str, data: bytes) -> None:
+        parent = self.dirname(path)
+        if parent:
+            await self.ensure_dir(parent)
+
+        temp_fd, temp_path = tempfile.mkstemp(prefix="agentscope-ssh-write-")
+        os.close(temp_fd)
+        try:
+            async with aiofiles.open(temp_path, mode="wb") as file_obj:
+                await file_obj.write(data)
+            result = await self._run_local_command(
+                [
+                    *self._scp_base_command(),
+                    temp_path,
+                    self._remote_spec(self.ssh_target, path),
+                ],
+            )
+            if not result.ok():
+                raise OSError(
+                    result.stderr.decode("utf-8", errors="replace").strip()
+                    or f"failed to copy file to remote path: {path}",
+                )
+        finally:
+            try:
+                os.remove(temp_path)
+            except FileNotFoundError:
+                pass
+
+    async def ensure_dir(self, path: str) -> None:
+        result = await self.exec_shell(["mkdir", "-p", path])
+        if not result.ok():
+            raise OSError(
+                result.stderr.decode("utf-8", errors="replace").strip()
+                or f"failed to create remote directory: {path}",
+            )
+
+    async def upload_directory(self, local_dir: str, dest_dir: str) -> None:
+        if not os.path.isdir(local_dir):
+            raise FileNotFoundError(f"local directory not found: {local_dir}")
+        await self.ensure_dir(dest_dir)
+        result = await self._run_local_command(
+            [
+                *self._scp_base_command(),
+                "-r",
+                os.path.join(local_dir, "."),
+                self._remote_spec(self.ssh_target, dest_dir),
+            ],
+        )
+        if not result.ok():
+            raise OSError(
+                result.stderr.decode("utf-8", errors="replace").strip()
+                or f"failed to upload directory to remote path: {dest_dir}",
+            )
+
+    async def write_stream(
+        self,
+        path: str,
+        stream: AsyncIterator[bytes],
+    ) -> None:
+        temp_fd, temp_path = tempfile.mkstemp(prefix="agentscope-ssh-stream-write-")
+        os.close(temp_fd)
+        try:
+            async with aiofiles.open(temp_path, mode="wb") as file_obj:
+                async for chunk in stream:
+                    await file_obj.write(chunk)
+            async with aiofiles.open(temp_path, mode="rb") as file_obj:
+                await self.write_file(path, await file_obj.read())
+        finally:
+            try:
+                os.remove(temp_path)
+            except FileNotFoundError:
+                pass
+
+    async def read_stream(
+        self,
+        path: str,
+        chunk_size: int = DEFAULT_READ_CHUNK_SIZE,
+    ) -> AsyncIterator[bytes]:
+        temp_fd, temp_path = tempfile.mkstemp(prefix="agentscope-ssh-stream-read-")
+        os.close(temp_fd)
+        try:
+            result = await self._run_local_command(
+                [
+                    *self._scp_base_command(),
+                    self._remote_spec(self.ssh_target, path),
+                    temp_path,
+                ],
+            )
+            if not result.ok():
+                raise FileNotFoundError(
+                    result.stderr.decode("utf-8", errors="replace").strip()
+                    or f"failed to copy remote file: {path}",
+                )
+            async with aiofiles.open(temp_path, mode="rb") as file_obj:
+                while True:
+                    chunk = await file_obj.read(chunk_size)
+                    if not chunk:
+                        break
+                    yield chunk
+        finally:
+            try:
+                os.remove(temp_path)
+            except FileNotFoundError:
+                pass
+
+
+async def _terminate_process(process: asyncio.subprocess.Process) -> None:
+    """Terminate one local subprocess and its process group."""
+    if process.returncode is None:
+        if os.name != "nt":
+            try:
+                os.killpg(os.getpgid(process.pid), signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                await asyncio.wait_for(process.wait(), timeout=1.0)
+            except asyncio.TimeoutError:
+                try:
+                    os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                await process.wait()
+        else:
+            process.kill()
+            await process.wait()
