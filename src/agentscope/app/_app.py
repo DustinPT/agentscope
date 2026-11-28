@@ -43,6 +43,7 @@ def create_app(
     workspace_manager: WorkspaceManagerBase,
     *,
     agent_asset_root: str | None = None,
+    attachment_root: str | None = None,
     extra_credentials: list[Type[CredentialBase]] | None = None,
     extra_middlewares: list[FastAPIMiddleware] | None = None,
     extra_agent_middlewares: AgentMiddlewareFactory | None = None,
@@ -95,6 +96,9 @@ def create_app(
             ``__aenter__`` / ``__aexit__``) is managed by the app
             lifespan. Pass a :class:`~agentscope.app._manager.
             LocalWorkspaceManager` for local-directory workspaces.
+        attachment_root (`str | None`, optional):
+            Root directory used by the application-level attachment store.
+            Defaults to ``".attachments"`` when omitted.
         extra_credentials (`list[Type[CredentialBase]] | None`, optional):
             Additional :class:`~agentscope.credential.CredentialBase`
             subclasses to register before the app starts.  Equivalent to
@@ -177,7 +181,9 @@ def create_app(
     app.state.agent_asset_store = AgentAssetStore(
         agent_asset_root or ".agent_assets",
     )
-    app.state.attachment_store = AttachmentStore()
+    app.state.attachment_store = AttachmentStore(
+        attachment_root or ".attachments",
+    )
     app.state.skill_library_service = None
     app.state.extra_agent_middlewares = extra_agent_middlewares
     app.state.extra_agent_tools = extra_agent_tools
