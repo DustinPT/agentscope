@@ -38,14 +38,12 @@ from typing import Self
 
 from agentscope._logging import logger
 from agentscope.mcp import MCPClient
-from agentscope.workspace import AgentWorkspaceView, E2BWorkspace
+from agentscope.workspace import AgentWorkspaceContext, E2BWorkspace
 from agentscope.workspace._e2b._bootstrap import (
     DEFAULT_GATEWAY_PORT,
     DEFAULT_TEMPLATE,
     DEFAULT_TIMEOUT,
 )
-from .._service._workspace_seed import sync_workspace_state
-from ..storage import AgentMCPAsset, AgentSkillAsset
 from ._base import IsolationPolicy, WorkspaceManagerBase
 
 DEFAULT_SWEEP_INTERVAL = 300.0
@@ -162,7 +160,7 @@ class E2BWorkspaceManager(WorkspaceManagerBase):
         workspace_id: str | None,
         user_id: str,
         agent_id: str,
-    ) -> AgentWorkspaceView:
+    ) -> AgentWorkspaceContext:
         """Construct an :class:`E2BWorkspace` and run its full ``initialize``.
 
         ``workspace_id=None`` lets :class:`WorkspaceBase` allocate a
@@ -192,10 +190,7 @@ class E2BWorkspaceManager(WorkspaceManagerBase):
         agent_id: str,
         session_id: str,
         workspace_id: str | None,
-        agent_mcps: list[MCPClient] | None = None,
-        agent_mcp_assets: list[AgentMCPAsset] | None = None,
-        agent_skill_assets: list[AgentSkillAsset] | None = None,
-    ) -> AgentWorkspaceView:
+    ) -> AgentWorkspaceContext:
         """Return an initialised workspace, reattaching on cache miss.
 
         On miss the manager calls ``E2BWorkspace(workspace_id=…)`` and
@@ -224,7 +219,7 @@ class E2BWorkspaceManager(WorkspaceManagerBase):
                 ``agentscope.workspace.id`` metadata.
 
         Returns:
-            `AgentWorkspaceView`:
+            `AgentWorkspaceContext`:
                 A live, initialised agent-scoped workspace view.
         """
         if workspace_id is None:
@@ -239,16 +234,7 @@ class E2BWorkspaceManager(WorkspaceManagerBase):
             if cached is not None:
                 ws, _ = cached
                 self._cache[workspace_id] = (ws, time.monotonic())
-                view = AgentWorkspaceView(ws, agent_id)
-                await sync_workspace_state(
-                    view,
-                    expected_mcps=agent_mcps or [],
-                    expected_mcp_assets=agent_mcp_assets or [],
-                    expected_skills=agent_skill_assets or [],
-                    manager_default_mcps=self._default_mcps,
-                    manager_skill_paths=self._skill_paths,
-                )
-                return view
+                return AgentWorkspaceContext(ws, agent_id)
 
         # Cache miss: build under the lock to prevent two concurrent
         # get_workspace(workspace_id=X) calls from creating two
@@ -258,33 +244,15 @@ class E2BWorkspaceManager(WorkspaceManagerBase):
             if cached is not None:
                 ws, _ = cached
                 self._cache[workspace_id] = (ws, time.monotonic())
-                view = AgentWorkspaceView(ws, agent_id)
-                await sync_workspace_state(
-                    view,
-                    expected_mcps=agent_mcps or [],
-                    expected_mcp_assets=agent_mcp_assets or [],
-                    expected_skills=agent_skill_assets or [],
-                    manager_default_mcps=self._default_mcps,
-                    manager_skill_paths=self._skill_paths,
-                )
-                return view
+                return AgentWorkspaceContext(ws, agent_id)
 
             ws = await self._build_and_start(
                 workspace_id=workspace_id,
                 user_id=user_id,
                 agent_id=agent_id,
             )
-            view = AgentWorkspaceView(ws, agent_id)
-            await sync_workspace_state(
-                view,
-                expected_mcps=agent_mcps or [],
-                expected_mcp_assets=agent_mcp_assets or [],
-                expected_skills=agent_skill_assets or [],
-                manager_default_mcps=self._default_mcps,
-                manager_skill_paths=self._skill_paths,
-            )
             self._cache[workspace_id] = (ws, time.monotonic())
-            return view
+            return AgentWorkspaceContext(ws, agent_id)
 
     async def close(self, workspace_id: str) -> None:
         """Close (= pause the sandbox) and evict a single workspace.

@@ -5,10 +5,14 @@ from ._attachment_store import AttachmentStore
 from ._channel import ChannelService
 from ._chat import ChatService
 from ._embedding import get_embedding_model
+from ._fixed_mcp_catalog import FixedMCPCatalog, FixedMCPEntry
+from ._fixed_skill_catalog import FixedSkillCatalog, FixedSkillEntry
 from ._knowledge_base import KnowledgeBaseService
 from ._model import get_model
 from ._projectors import RecursiveHitlProjector
 from ._session import SessionService
+from ._session_mcporter import SessionMcporter
+from ._session_offloader import SessionOffloader
 from ._session_projection import SessionProjection
 from ._skill_library import SkillLibraryService
 from ._skill_reranker import (
@@ -19,11 +23,6 @@ from ._skill_reranker import (
 )
 from ._toolkit import get_toolkit
 from ._tts_model import get_tts_model
-from ._workspace_seed import (
-    sync_workspace_mcps,
-    sync_workspace_skills,
-    sync_workspace_state,
-)
 
 __all__ = [
     "AgentAssetStore",
@@ -32,10 +31,16 @@ __all__ = [
     "CrossEncoderSkillReranker",
     "ChatService",
     "DashScopeSkillReranker",
+    "FixedMCPCatalog",
+    "FixedMCPEntry",
+    "FixedSkillCatalog",
+    "FixedSkillEntry",
     "LlamaServeSkillReranker",
     "SessionService",
     "KnowledgeBaseService",
     "RecursiveHitlProjector",
+    "SessionMcporter",
+    "SessionOffloader",
     "SkillLibraryService",
     "SkillRerankerBase",
     "SessionProjection",
@@ -43,7 +48,4 @@ __all__ = [
     "get_model",
     "get_tts_model",
     "get_toolkit",
-    "sync_workspace_mcps",
-    "sync_workspace_skills",
-    "sync_workspace_state",
 ]

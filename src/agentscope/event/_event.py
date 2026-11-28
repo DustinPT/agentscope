@@ -350,6 +350,8 @@ class ToolResultDataDeltaEvent(EventBase):
     """Unique identifier of the data block created by this event."""
     media_type: str
     """MIME type of the binary content."""
+    name: str | None = None
+    """Optional human-readable filename associated with the binary content."""
     data: str | None = None
     """Base64-encoded binary data, mutually exclusive with `url`."""
     url: str | None = None

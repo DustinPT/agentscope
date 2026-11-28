@@ -10,8 +10,8 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Self
 
 from ...mcp import MCPClient
-from ...workspace import WorkspaceBase
-from ..storage import AgentMCPAsset, AgentSkillAsset
+from ...workspace import AgentWorkspaceContext, WorkspaceBase
+from ._runtime_state import WorkspaceRuntimeState
 
 if TYPE_CHECKING:
     from ..storage import StorageBase
@@ -103,6 +103,37 @@ class WorkspaceManagerBase(ABC):
         """Produce an id for a workspace nobody holds yet."""
         return uuid.uuid4().hex
 
+    async def get_runtime_state(
+        self,
+        workspace_id: str,
+    ) -> WorkspaceRuntimeState:
+        """Return runtime availability for one workspace."""
+        del workspace_id
+        state = WorkspaceRuntimeState()
+        state.mark_ready()
+        return state
+
+    async def wait_until_ready(
+        self,
+        workspace_id: str,
+        *,
+        timeout: float | None = None,
+        require_workspace: bool = False,
+    ) -> WorkspaceRuntimeState:
+        """Wait for one workspace to finish initialization."""
+        del workspace_id, timeout, require_workspace
+        state = WorkspaceRuntimeState()
+        state.mark_ready()
+        return state
+
+    def get_default_skill_paths(self) -> list[str]:
+        """Return manager-configured fixed skill paths in stable order."""
+        return list(getattr(self, "_skill_paths", []))
+
+    def get_default_mcps(self) -> list[MCPClient]:
+        """Return manager-configured fixed MCP definitions in stable order."""
+        return list(getattr(self, "_default_mcps", []))
+
     @abstractmethod
     async def get_workspace(
         self,
@@ -110,10 +141,7 @@ class WorkspaceManagerBase(ABC):
         agent_id: str,
         session_id: str,
         workspace_id: str | None,
-        agent_mcps: list[MCPClient] | None = None,
-        agent_mcp_assets: list[AgentMCPAsset] | None = None,
-        agent_skill_assets: list[AgentSkillAsset] | None = None,
-    ) -> WorkspaceBase:
+    ) -> AgentWorkspaceContext:
         """Return an initialized workspace.
 
         Args:

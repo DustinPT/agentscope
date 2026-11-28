@@ -94,7 +94,7 @@ from ..permission import (
     PermissionEngine,
     PermissionDecision,
 )
-from ..workspace import Offloader, WorkspaceBase
+from ..workspace import Offloader
 from ..types import ReplyFinishedReason
 
 if TYPE_CHECKING:
@@ -777,7 +777,7 @@ class Agent:
             "[AGENT %s]: The context compression finished.",
             self.name,
         )
-        usage = res.usage
+        usage = res.usage if res is not None else None
         input_tokens = usage.input_tokens if usage is not None else None
         output_tokens = usage.output_tokens if usage is not None else None
         yield ToolResultTextDeltaEvent(
@@ -3014,8 +3014,9 @@ class Agent:
             prompt.append(skill_instructions)
 
         # Workspace & offloader instructions
-        if isinstance(self.offloader, WorkspaceBase):
-            offload_instructions = await self.offloader.get_instructions()
+        get_instructions = getattr(self.offloader, "get_instructions", None)
+        if callable(get_instructions):
+            offload_instructions = await get_instructions()
             if offload_instructions:
                 prompt.append(offload_instructions)
 
@@ -3609,6 +3610,7 @@ class Agent:
                         reply_id=self.state.reply_id,
                         tool_call_id=tool_call_id,
                         media_type=block.source.media_type,
+                        name=block.name,
                         data=block.source.data,
                     )
                 elif isinstance(block.source, URLSource):
@@ -3616,5 +3618,6 @@ class Agent:
                         reply_id=self.state.reply_id,
                         tool_call_id=tool_call_id,
                         media_type=block.source.media_type,
+                        name=block.name,
                         url=str(block.source.url),
                     )

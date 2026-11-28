@@ -89,6 +89,12 @@ class MCPClient(BaseModel):
         description="The MCP name.",
     )
 
+    description: str = Field(
+        default="",
+        title="Description",
+        description="Human-friendly summary of what this MCP server provides.",
+    )
+
     is_stateful: bool = Field(
         title="Stateful",
         description=(

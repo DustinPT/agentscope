@@ -97,7 +97,7 @@ class LocalWorkspace(SkillIndexMixin, WorkspaceBase):
 
         Prepares only the shared filesystem root. Agent-scoped MCP and
         skill resources are restored lazily when an
-        :class:`AgentWorkspaceView` binds to this runtime.
+        agent-scoped workspace context binds to this runtime.
         """
         if self.is_alive:
             return

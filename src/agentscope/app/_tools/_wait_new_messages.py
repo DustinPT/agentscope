@@ -149,7 +149,6 @@ class WaitNewMessages(_SessionToolBase):
         )
         materialized_messages = await self._chat_service._attachment_store.materialize_messages_for_model(
             [delta_message],
-            workspace=self._workspace,
             formatter=None,
         )
         payload = self._serialize_message(

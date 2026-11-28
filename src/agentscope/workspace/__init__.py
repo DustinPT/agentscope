@@ -2,8 +2,8 @@
 """The workspace module in agentscope."""
 
 
-from ._agent_workspace import AgentWorkspaceView
 from ._base import WorkspaceBase
+from ._context import AgentWorkspaceContext
 from ._local_workspace import LocalWorkspace
 from ._offload_protocol import Offloader
 from ._docker import DockerBackend, DockerWorkspace
@@ -13,7 +13,7 @@ from ._srt import SRTBackend, SRTWorkspace
 
 __all__ = [
     "WorkspaceBase",
-    "AgentWorkspaceView",
+    "AgentWorkspaceContext",
     "LocalWorkspace",
     "DockerBackend",
     "DockerWorkspace",

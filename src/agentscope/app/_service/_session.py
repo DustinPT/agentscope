@@ -509,9 +509,7 @@ class SessionService:
         session,
     ) -> None:
         """Delete all persisted attachments for one session."""
-        workspace = await self._resolve_workspace_for_session(user_id, session)
         await self._attachment_store.delete_session_attachments(
-            workspace,
             session_id=session.id,
         )
 
@@ -523,9 +521,7 @@ class SessionService:
         kept_message_ids: set[str],
     ) -> None:
         """Delete attachments that no longer belong to retained messages."""
-        workspace = await self._resolve_workspace_for_session(user_id, session)
         await self._attachment_store.prune_session_attachments(
-            workspace,
             session_id=session.id,
             kept_message_ids=kept_message_ids,
         )

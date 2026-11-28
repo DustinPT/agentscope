@@ -56,6 +56,7 @@ from ..middleware import (
     SubAgentPromptMiddleware,
     TeamMemberMiddleware,
     ToolOffloadMiddleware,
+    WorkspaceCapabilityHintMiddleware,
 )
 from .._subagent_runtime import (
     build_settlement_hint_content,
@@ -99,6 +100,10 @@ from ...state import ToolRuntimeContext
 from ...types import ReplyFinishedReason
 from ._agent_asset_store import AgentAssetStore
 from ._attachment_store import AttachmentStore
+from ._fixed_mcp_catalog import FixedMCPCatalog
+from ._fixed_skill_catalog import FixedSkillCatalog
+from ._session_mcporter import SessionMcporter
+from ._session_offloader import SessionOffloader
 
 
 @dataclass
@@ -124,10 +129,8 @@ class _AttachmentModelCallMiddleware(MiddlewareBase):
     def __init__(
         self,
         attachment_store: AttachmentStore,
-        workspace,
     ) -> None:
         self._attachment_store = attachment_store
-        self._workspace = workspace
 
     async def on_model_call(
         self,
@@ -142,7 +145,6 @@ class _AttachmentModelCallMiddleware(MiddlewareBase):
         materialized_messages = (
             await self._attachment_store.materialize_messages_for_model(
                 input_kwargs["messages"],
-                workspace=self._workspace,
                 formatter=formatter,
             )
         )
@@ -388,6 +390,30 @@ class ChatService:
         ]
         return resolved_mcp_assets, resolved_skills
 
+    def _build_fixed_skill_catalog(
+        self,
+        *,
+        resolved_skills: list[AgentSkillAsset],
+    ) -> FixedSkillCatalog:
+        """Build the fixed-skill catalog for one runtime assembly."""
+        return FixedSkillCatalog.from_sources(
+            default_skill_paths=self._workspace_manager.get_default_skill_paths(),
+            agent_skills=resolved_skills,
+        )
+
+    def _build_fixed_mcp_catalog(
+        self,
+        *,
+        agent_record: AgentRecord,
+        resolved_mcp_assets: list[AgentMCPAsset],
+    ) -> FixedMCPCatalog:
+        """Build the fixed-MCP catalog for one runtime assembly."""
+        return FixedMCPCatalog.from_sources(
+            default_mcps=self._workspace_manager.get_default_mcps(),
+            agent_mcps=agent_record.data.mcps,
+            agent_mcp_assets=resolved_mcp_assets,
+        )
+
     @staticmethod
     def _checkpoint_char_delta(event: object) -> int:
         """Return the model-output character contribution of *event*."""
@@ -499,13 +525,11 @@ class ChatService:
         self,
         message: Msg,
         *,
-        workspace,
         session_id: str,
     ) -> Msg:
-        """Persist message attachments to workspace and store references."""
+        """Persist message attachments to app storage and store references."""
         return await self._attachment_store.persist_message_attachments(
             message,
-            workspace=workspace,
             session_id=session_id,
         )
 
@@ -515,16 +539,23 @@ class ChatService:
         *,
         workspace,
         session_id: str,
+        predehydrated_messages: dict[str, Msg] | None = None,
     ) -> list[Msg]:
         """Persist attachments for multiple messages."""
-        return [
-            await self._dehydrate_message_for_storage(
-                message,
-                workspace=workspace,
-                session_id=session_id,
+        dehydrated: list[Msg] = []
+        predehydrated_messages = predehydrated_messages or {}
+        for message in messages:
+            cached = predehydrated_messages.get(message.id)
+            if cached is not None:
+                dehydrated.append(cached.model_copy(deep=True))
+                continue
+            dehydrated.append(
+                await self._dehydrate_message_for_storage(
+                    message,
+                    session_id=session_id,
+                ),
             )
-            for message in messages
-        ]
+        return dehydrated
 
     async def _build_state_for_storage(
         self,
@@ -532,6 +563,7 @@ class ChatService:
         state,
         workspace,
         session_id: str,
+        predehydrated_messages: dict[str, Msg] | None = None,
     ):
         """Create a storage-safe state snapshot with dehydrated context."""
         state_copy = state.model_copy(deep=True)
@@ -540,6 +572,7 @@ class ChatService:
                 list(state_copy.context),
                 workspace=workspace,
                 session_id=session_id,
+                predehydrated_messages=predehydrated_messages,
             )
         return state_copy
 
@@ -826,14 +859,14 @@ class ChatService:
             target_reply,
             checkpoint_state.latest_replay_entry_id,
         )
+        stored_reply = await self._dehydrate_message_for_storage(
+            target_reply,
+            session_id=session_id,
+        )
         await self._storage.upsert_message(
             user_id,
             session_id,
-            await self._dehydrate_message_for_storage(
-                target_reply,
-                workspace=workspace,
-                session_id=session_id,
-            ),
+            stored_reply,
         )
 
         self._remove_empty_terminal_reply_from_context(agent, reply_id)
@@ -845,6 +878,7 @@ class ChatService:
                 state=agent.state,
                 workspace=workspace,
                 session_id=session_id,
+                predehydrated_messages={target_reply.id: stored_reply},
             ),
         )
         return target_reply
@@ -1126,14 +1160,14 @@ class ChatService:
             target_reply,
             checkpoint_state.latest_replay_entry_id,
         )
+        stored_reply = await self._dehydrate_message_for_storage(
+            target_reply,
+            session_id=session_id,
+        )
         await self._storage.upsert_message(
             user_id,
             session_id,
-            await self._dehydrate_message_for_storage(
-                target_reply,
-                workspace=workspace,
-                session_id=session_id,
-            ),
+            stored_reply,
         )
 
         self._remove_empty_terminal_reply_from_context(agent, reply_id)
@@ -1145,6 +1179,7 @@ class ChatService:
                 state=agent.state,
                 workspace=workspace,
                 session_id=session_id,
+                predehydrated_messages={target_reply.id: stored_reply},
             ),
         )
         return target_reply
@@ -1165,14 +1200,14 @@ class ChatService:
             reply_msg,
             checkpoint_state.latest_replay_entry_id,
         )
+        stored_reply = await self._dehydrate_message_for_storage(
+            reply_msg,
+            session_id=session_id,
+        )
         await self._storage.upsert_message(
             user_id,
             session_id,
-            await self._dehydrate_message_for_storage(
-                reply_msg,
-                workspace=workspace,
-                session_id=session_id,
-            ),
+            stored_reply,
         )
         await self._storage.update_session_state(
             user_id=user_id,
@@ -1182,6 +1217,7 @@ class ChatService:
                 state=agent.state,
                 workspace=workspace,
                 session_id=session_id,
+                predehydrated_messages={reply_msg.id: stored_reply},
             ),
         )
 
@@ -1709,18 +1745,19 @@ class ChatService:
         resolved_mcp_assets, resolved_skills = self._resolve_managed_assets(
             agent_record,
         )
+        fixed_mcp_catalog = self._build_fixed_mcp_catalog(
+            agent_record=agent_record,
+            resolved_mcp_assets=resolved_mcp_assets,
+        )
+        fixed_skill_catalog = self._build_fixed_skill_catalog(
+            resolved_skills=resolved_skills,
+        )
         workspace = await self._workspace_manager.get_workspace(
             user_id,
             agent_record.id,
             session_id,
             session_record.config.workspace_id,
-            agent_mcps=agent_record.data.mcps,
-            agent_mcp_assets=resolved_mcp_assets,
-            agent_skill_assets=resolved_skills,
         )
-
-        session_state = deepcopy(session_record.state)
-        session_state.session_id = session_id
         session_state.conversation_kind = session_record.conversation_kind
         if (
             workspace.workdir
@@ -1754,6 +1791,16 @@ class ChatService:
             if channel is not None
             else []
         )
+        session_mcporter = SessionMcporter(
+            workspace=workspace,
+            session_id=session_id,
+            catalog=fixed_mcp_catalog,
+        )
+        offloader = SessionOffloader(
+            session_id=session_id,
+            attachment_store=self._attachment_store,
+            workspace=workspace,
+        )
 
         main_session_chat_context = await self._build_main_session_chat_context(
             user_id=user_id,
@@ -1775,6 +1822,13 @@ class ChatService:
         middlewares: list = [
             EnvironmentInfoMiddleware(session_id=session_id),
             InboxMiddleware(self._message_bus),
+            WorkspaceCapabilityHintMiddleware(
+                fixed_skill_catalog=fixed_skill_catalog,
+                fixed_mcps=[
+                    (entry.name, entry.description)
+                    for entry in fixed_mcp_catalog.list_entries()
+                ],
+            ),
             SandboxViolationHintMiddleware(),
             StateChangeMiddleware(
                 message_bus=self._message_bus,
@@ -1782,7 +1836,6 @@ class ChatService:
             ),
             _AttachmentModelCallMiddleware(
                 attachment_store=self._attachment_store,
-                workspace=workspace,
             ),
         ]
         if (
@@ -1862,6 +1915,9 @@ class ChatService:
             agent_record=agent_record,
             session_record=runtime_session,
             agent_asset_store=self._agent_asset_store,
+            fixed_mcp_catalog=fixed_mcp_catalog,
+            fixed_skill_catalog=fixed_skill_catalog,
+            session_mcporter=session_mcporter,
             extra_factory=self._extra_agent_tools,
             sub_agent_templates=self._sub_agent_templates,
             channel_tools=channel_tools,
@@ -1880,6 +1936,7 @@ class ChatService:
 
         return {
             "workspace": workspace,
+            "offloader": offloader,
             "session_state": session_state,
             "runtime_session": runtime_session,
             "toolkit": toolkit,
@@ -1942,7 +1999,7 @@ class ChatService:
                 toolkit=runtime_context["toolkit"],
                 state=runtime_context["session_state"],
                 middlewares=runtime_context["middlewares"],
-                offloader=runtime_context["workspace"],
+                offloader=runtime_context["offloader"],
                 context_config=agent_record.data.context_config,
                 react_config=agent_record.data.react_config,
             )
@@ -2226,14 +2283,18 @@ class ChatService:
         resolved_mcp_assets, resolved_skills = self._resolve_managed_assets(
             agent_record,
         )
+        fixed_mcp_catalog = self._build_fixed_mcp_catalog(
+            agent_record=agent_record,
+            resolved_mcp_assets=resolved_mcp_assets,
+        )
+        fixed_skill_catalog = self._build_fixed_skill_catalog(
+            resolved_skills=resolved_skills,
+        )
         workspace = await self._workspace_manager.get_workspace(
             user_id,
             agent_id,
             session_id,
             session_record.config.workspace_id,
-            agent_mcps=agent_record.data.mcps,
-            agent_mcp_assets=resolved_mcp_assets,
-            agent_skill_assets=resolved_skills,
         )
 
         # Add workspace working directory to the permission context
@@ -2267,6 +2328,16 @@ class ChatService:
             if channel is not None
             else []
         )
+        session_mcporter = SessionMcporter(
+            workspace=workspace,
+            session_id=session_id,
+            catalog=fixed_mcp_catalog,
+        )
+        offloader = SessionOffloader(
+            session_id=session_id,
+            attachment_store=self._attachment_store,
+            workspace=workspace,
+        )
 
         # ----------------------------------------------------------------
         # 2. Middlewares — framework-supplied first, then caller extras.
@@ -2278,6 +2349,13 @@ class ChatService:
         middlewares: list = [
             EnvironmentInfoMiddleware(session_id=session_id),
             InboxMiddleware(self._message_bus),
+            WorkspaceCapabilityHintMiddleware(
+                fixed_skill_catalog=fixed_skill_catalog,
+                fixed_mcps=[
+                    (entry.name, entry.description)
+                    for entry in fixed_mcp_catalog.list_entries()
+                ],
+            ),
             SandboxViolationHintMiddleware(),
             StateChangeMiddleware(
                 message_bus=self._message_bus,
@@ -2285,7 +2363,6 @@ class ChatService:
             ),
             _AttachmentModelCallMiddleware(
                 attachment_store=self._attachment_store,
-                workspace=workspace,
             ),
         ]
         if (
@@ -2365,6 +2442,9 @@ class ChatService:
             agent_record=agent_record,
             session_record=session_record,
             agent_asset_store=self._agent_asset_store,
+            fixed_mcp_catalog=fixed_mcp_catalog,
+            fixed_skill_catalog=fixed_skill_catalog,
+            session_mcporter=session_mcporter,
             extra_factory=self._extra_agent_tools,
             sub_agent_templates=self._sub_agent_templates,
             channel_tools=channel_tools,
@@ -2438,7 +2518,7 @@ class ChatService:
             react_config=agent_record.data.react_config,
             state=agent_state,
             middlewares=middlewares,
-            offloader=workspace,
+            offloader=offloader,
         )
 
         # ----------------------------------------------------------------
@@ -2511,7 +2591,6 @@ class ChatService:
                                     agent.state,
                                     prior_context_messages=persisted_input_msgs,
                                 ),
-                                workspace=workspace,
                                 session_id=session_id,
                             )
                             await self._storage.upsert_message(
@@ -2730,15 +2809,17 @@ class ChatService:
                         reply_msg,
                         checkpoint_state.latest_replay_entry_id,
                     )
+                    stored_reply = await self._dehydrate_message_for_storage(
+                        reply_msg,
+                        session_id=session_id,
+                    )
                     await self._storage.upsert_message(
                         user_id,
                         session_id,
-                        await self._dehydrate_message_for_storage(
-                            reply_msg,
-                            workspace=workspace,
-                            session_id=session_id,
-                        ),
+                        stored_reply,
                     )
+                else:
+                    stored_reply = None
 
                 # Persist the updated agent state. MUST happen inside the
                 # session lock: if we released the lock first, another
@@ -2752,6 +2833,11 @@ class ChatService:
                         state=agent.state,
                         workspace=workspace,
                         session_id=session_id,
+                        predehydrated_messages=(
+                            {reply_msg.id: stored_reply}
+                            if reply_msg is not None and stored_reply is not None
+                            else None
+                        ),
                     ),
                 )
 

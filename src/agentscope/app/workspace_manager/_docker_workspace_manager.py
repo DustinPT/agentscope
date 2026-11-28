@@ -32,14 +32,12 @@ from typing import Self
 
 from agentscope._logging import logger
 from agentscope.mcp import MCPClient
-from agentscope.workspace import AgentWorkspaceView
+from agentscope.workspace import AgentWorkspaceContext
 from agentscope.workspace._docker import DockerWorkspace
 from agentscope.workspace._docker._make_dockerfile import (
     DEFAULT_BASE_IMAGE,
     DEFAULT_GATEWAY_PORT,
 )
-from .._service._workspace_seed import sync_workspace_state
-from ..storage import AgentMCPAsset, AgentSkillAsset
 from ._base import IsolationPolicy, WorkspaceManagerBase
 
 DEFAULT_SWEEP_INTERVAL = 300.0
@@ -143,7 +141,7 @@ class DockerWorkspaceManager(WorkspaceManagerBase):
         *,
         workspace_id: str,
         user_id: str,
-    ) -> AgentWorkspaceView:
+    ) -> AgentWorkspaceContext:
         """Create a :class:`DockerWorkspace` for ``(user_id, workspace_id)``
         and run its full ``initialize``.
 
@@ -172,10 +170,7 @@ class DockerWorkspaceManager(WorkspaceManagerBase):
         agent_id: str,
         session_id: str,
         workspace_id: str | None,
-        agent_mcps: list[MCPClient] | None = None,
-        agent_mcp_assets: list[AgentMCPAsset] | None = None,
-        agent_skill_assets: list[AgentSkillAsset] | None = None,
-    ) -> AgentWorkspaceView:
+    ) -> AgentWorkspaceContext:
         """Return an initialised workspace, building one on cache miss.
 
         On miss the manager calls ``DockerWorkspace(workspace_id=…)``
@@ -200,7 +195,7 @@ class DockerWorkspaceManager(WorkspaceManagerBase):
                 key and the container name suffix.
 
         Returns:
-            `AgentWorkspaceView`:
+            `AgentWorkspaceContext`:
                 A live, initialised agent-scoped workspace view.
         """
         if workspace_id is None:
@@ -215,16 +210,7 @@ class DockerWorkspaceManager(WorkspaceManagerBase):
             if cached is not None:
                 ws, _ = cached
                 self._cache[workspace_id] = (ws, time.monotonic())
-                view = AgentWorkspaceView(ws, agent_id)
-                await sync_workspace_state(
-                    view,
-                    expected_mcps=agent_mcps or [],
-                    expected_mcp_assets=agent_mcp_assets or [],
-                    expected_skills=agent_skill_assets or [],
-                    manager_default_mcps=self._default_mcps,
-                    manager_skill_paths=self._skill_paths,
-                )
-                return view
+                return AgentWorkspaceContext(ws, agent_id)
 
         # Cache miss: build under the lock to prevent two concurrent
         # get_workspace(workspace_id=X) calls from creating two
@@ -234,32 +220,14 @@ class DockerWorkspaceManager(WorkspaceManagerBase):
             if cached is not None:
                 ws, _ = cached
                 self._cache[workspace_id] = (ws, time.monotonic())
-                view = AgentWorkspaceView(ws, agent_id)
-                await sync_workspace_state(
-                    view,
-                    expected_mcps=agent_mcps or [],
-                    expected_mcp_assets=agent_mcp_assets or [],
-                    expected_skills=agent_skill_assets or [],
-                    manager_default_mcps=self._default_mcps,
-                    manager_skill_paths=self._skill_paths,
-                )
-                return view
+                return AgentWorkspaceContext(ws, agent_id)
 
             ws = await self._build_and_start(
                 workspace_id=workspace_id,
                 user_id=user_id,
             )
-            view = AgentWorkspaceView(ws, agent_id)
-            await sync_workspace_state(
-                view,
-                expected_mcps=agent_mcps or [],
-                expected_mcp_assets=agent_mcp_assets or [],
-                expected_skills=agent_skill_assets or [],
-                manager_default_mcps=self._default_mcps,
-                manager_skill_paths=self._skill_paths,
-            )
             self._cache[workspace_id] = (ws, time.monotonic())
-            return view
+            return AgentWorkspaceContext(ws, agent_id)
 
     async def close(self, workspace_id: str) -> None:
         """Close and evict a single workspace from the cache.

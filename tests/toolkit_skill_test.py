@@ -24,7 +24,7 @@ def _make_skill(
         description=description,
         dir=dir_,
         markdown="",
-        updated_at=0.0,
+        content_hash="test-hash",
     )
 
 
@@ -277,7 +277,7 @@ class ToolkitSkillViewerTest(IsolatedAsyncioTestCase):
 
         self.assertEqual(len(chunks), 1)
         self.assertDictEqual(
-            chunks[0].model_dump(),
+            chunks[0].model_dump(mode="json"),
             {
                 "content": [
                     {
@@ -288,6 +288,7 @@ class ToolkitSkillViewerTest(IsolatedAsyncioTestCase):
                 ],
                 "state": "running",
                 "is_last": True,
+                "restart_session": False,
                 "metadata": {},
                 "id": AnyString(),
             },
@@ -295,7 +296,7 @@ class ToolkitSkillViewerTest(IsolatedAsyncioTestCase):
 
         self.assertIsNotNone(response)
         self.assertDictEqual(
-            response.model_dump(),
+            response.model_dump(mode="json"),
             {
                 "content": [
                     {
@@ -305,6 +306,7 @@ class ToolkitSkillViewerTest(IsolatedAsyncioTestCase):
                     },
                 ],
                 "state": "success",
+                "restart_session": False,
                 "metadata": {},
                 "id": "test_call_1",
             },
@@ -333,7 +335,7 @@ class ToolkitSkillViewerTest(IsolatedAsyncioTestCase):
 
         self.assertEqual(len(chunks), 1)
         self.assertDictEqual(
-            chunks[0].model_dump(),
+            chunks[0].model_dump(mode="json"),
             {
                 "content": [
                     {
@@ -345,6 +347,7 @@ class ToolkitSkillViewerTest(IsolatedAsyncioTestCase):
                 ],
                 "state": "error",
                 "is_last": True,
+                "restart_session": False,
                 "metadata": {},
                 "id": AnyString(),
             },
@@ -352,7 +355,7 @@ class ToolkitSkillViewerTest(IsolatedAsyncioTestCase):
 
         self.assertIsNotNone(response)
         self.assertDictEqual(
-            response.model_dump(),
+            response.model_dump(mode="json"),
             {
                 "content": [
                     {
@@ -363,6 +366,7 @@ class ToolkitSkillViewerTest(IsolatedAsyncioTestCase):
                     },
                 ],
                 "state": "error",
+                "restart_session": False,
                 "metadata": {},
                 "id": "test_call_2",
             },

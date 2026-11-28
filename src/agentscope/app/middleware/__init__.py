@@ -12,6 +12,9 @@ from ._state_change_middleware import StateChangeMiddleware
 from ._subagent_prompt_middleware import SubAgentPromptMiddleware
 from ._team_member_middleware import TeamMemberMiddleware
 from ._tool_offload_middleware import ToolOffloadMiddleware
+from ._workspace_capability_hint_middleware import (
+    WorkspaceCapabilityHintMiddleware,
+)
 
 
 __all__ = [
@@ -27,4 +30,5 @@ __all__ = [
     "SubAgentPromptMiddleware",
     "TeamMemberMiddleware",
     "ToolOffloadMiddleware",
+    "WorkspaceCapabilityHintMiddleware",
 ]

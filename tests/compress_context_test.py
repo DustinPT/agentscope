@@ -21,7 +21,15 @@ from agentscope.message import (
     ToolResultBlock,
     ToolResultState,
 )
-from agentscope.tool import Toolkit
+from agentscope.tool import LocalBackend, Toolkit
+
+
+def _dump_msgs(msgs: list) -> list[dict]:
+    """Serialize messages without asserting incidental fields."""
+    return [
+        msg.model_dump(exclude={"finished_reason"})
+        for msg in msgs
+    ]
 
 
 class ContextCompressionTest(IsolatedAsyncioTestCase):
@@ -29,6 +37,7 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self) -> None:
         """The async setup method."""
+        self.backend = LocalBackend()
 
     async def test_split_function(self) -> None:
         """The template test."""
@@ -149,7 +158,7 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
             tools=[],
         )
         self.assertListEqual(
-            [_.model_dump() for _ in to_compress],
+            _dump_msgs(to_compress),
             [
                 {
                     "id": "1",
@@ -186,7 +195,7 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
             ],
         )
         self.assertListEqual(
-            [_.model_dump() for _ in to_reserve],
+            _dump_msgs(to_reserve),
             [
                 {
                     "id": "2",
@@ -248,7 +257,7 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
             tools=[],
         )
         self.assertListEqual(
-            [_.model_dump() for _ in to_compress],
+            _dump_msgs(to_compress),
             [
                 {
                     "id": "1",
@@ -290,7 +299,7 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
             ],
         )
         self.assertListEqual(
-            [_.model_dump() for _ in to_reserve],
+            _dump_msgs(to_reserve),
             [
                 {
                     "id": "3",
@@ -335,7 +344,7 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
             tools=[],
         )
         self.assertListEqual(
-            [_.model_dump() for _ in to_compress],
+            _dump_msgs(to_compress),
             [
                 {
                     "id": "1",
@@ -372,7 +381,7 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
             ],
         )
         self.assertListEqual(
-            [_.model_dump() for _ in to_reserve],
+            _dump_msgs(to_reserve),
             [
                 {
                     "id": "2",
@@ -433,7 +442,7 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
             tools=[],
         )
         self.assertListEqual(
-            [_.model_dump() for _ in to_compress],
+            _dump_msgs(to_compress),
             [
                 {
                     "id": "1",
@@ -454,7 +463,7 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
             ],
         )
         self.assertListEqual(
-            [_.model_dump() for _ in to_reserve],
+            _dump_msgs(to_reserve),
             [
                 {
                     "id": "2",
@@ -519,11 +528,11 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
             tools=[],
         )
         self.assertListEqual(
-            [_.model_dump() for _ in to_compress],
+            _dump_msgs(to_compress),
             [],
         )
         self.assertListEqual(
-            [_.model_dump() for _ in to_reserve],
+            _dump_msgs(to_reserve),
             [
                 {
                     "id": "2",
@@ -633,7 +642,7 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
         )
 
         self.assertListEqual(
-            [_.model_dump() for _ in agent.state.context],
+            _dump_msgs(agent.state.context),
             [
                 {
                     "id": "2",
@@ -673,7 +682,7 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
     async def test_context_compression_falls_back_to_plain_text_summary(
         self,
     ) -> None:
-        """Compression falls back to plain text when structured output fails."""
+        """Compression truncates context when structured output fails."""
         model = MockModel(
             context_size=100,
             mock_chat_responses=[
@@ -740,21 +749,10 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
 
         self.assertEqual(
             agent.state.summary,
-            """<system-info>Here is a summary of your previous work
-# Task Overview
-1
-
-# Current State
-2
-
-# Important Discoveries
-3
-
-# Next Steps
-4
-
-# Context to Preserve
-5</system-info>""",
+            (
+                "<system-info>Some earlier messages were truncated for "
+                "limited context.</system-info>"
+            ),
         )
 
     async def test_context_compression_clears_evicted_read_cache(self) -> None:
@@ -805,6 +803,7 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
             )
             await agent.state.tool_context.cache_file_version(
                 file_path=file_path,
+                backend=self.backend,
                 source_kind="read",
                 content="content\n",
             )
@@ -900,6 +899,7 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
             )
             await agent.state.tool_context.cache_file_version(
                 file_path=file_path,
+                backend=self.backend,
                 source_kind="read",
                 content="content\n",
             )
@@ -959,6 +959,7 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
             )
             await agent.state.tool_context.cache_file_version(
                 file_path=file_path,
+                backend=self.backend,
                 source_kind="read",
                 content="content\n",
             )
@@ -1034,6 +1035,7 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
             )
             await agent.state.tool_context.cache_file_version(
                 file_path=file_path,
+                backend=self.backend,
                 source_kind="edit",
                 content="content\n",
             )
@@ -1110,6 +1112,7 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
             )
             await agent.state.tool_context.cache_file_version(
                 file_path=file_path,
+                backend=self.backend,
                 source_kind="read",
                 content="content\n",
             )

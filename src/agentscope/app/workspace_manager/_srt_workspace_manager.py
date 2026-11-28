@@ -8,18 +8,15 @@ import importlib.resources as resources
 import json
 import os
 import sys
-import time
 from typing import Any
 
 from ..._logging import logger
 from ...mcp import MCPClient
-from ...workspace import AgentWorkspaceView
 from ...workspace._srt._paths import (
     active_virtualenv_dir,
     runtime_module_search_paths,
 )
 from ...workspace._srt._srt_workspace import SRTWorkspace
-from .._service._workspace_seed import sync_workspace_state
 from ..storage import (
     AgentMCPAsset,
     AgentSkillAsset,
@@ -30,6 +27,7 @@ from ..storage import (
 )
 from ._base import IsolationPolicy
 from ._local_workspace_manager import LocalWorkspaceManager
+from ._runtime_state import WorkspaceRuntimeEntry
 
 
 class SRTWorkspaceManager(LocalWorkspaceManager):
@@ -149,105 +147,29 @@ class SRTWorkspaceManager(LocalWorkspaceManager):
             startup_timeout=self._startup_timeout,
         )
 
-    async def get_workspace(
+    async def _workspace_requires_refresh(
         self,
+        entry: WorkspaceRuntimeEntry,
+        *,
+        workspace_id: str,
         user_id: str,
         agent_id: str,
-        session_id: str,
-        workspace_id: str | None,
-        agent_mcps: list[MCPClient] | None = None,
-        agent_mcp_assets: list[AgentMCPAsset] | None = None,
-        agent_skill_assets: list[AgentSkillAsset] | None = None,
-    ) -> AgentWorkspaceView:
-        """Return an initialized SRT workspace, rebuilding on cache miss."""
-        if workspace_id is None:
-            workspace_id = await self.assign_workspace_id(
-                user_id=user_id,
-                agent_id=agent_id,
-                session_id=session_id,
-            )
-
-        async with self._lock:
-            now = time.monotonic()
-            expired = self._pop_expired(now)
-            rebuild: list[SRTWorkspace] = []
-            cached = self._cache.get(workspace_id)
-            if cached is not None:
-                ws, _ = cached
-                needs_rebuild = await self._workspace_requires_rebuild(
-                    workspace_id=workspace_id,
-                    user_id=user_id,
-                    agent_id=agent_id,
-                )
-                is_healthy = False if needs_rebuild else await ws.is_runtime_healthy()
-                if needs_rebuild or not is_healthy:
-                    self._cache.pop(workspace_id, None)
-                    rebuild.append(ws)
-                    hit = None
-                else:
-                    self._cache[workspace_id] = (ws, now)
-                    hit = ws
-            else:
-                hit = None
-
-        stale = [*expired, *rebuild]
-        if stale:
-            await asyncio.gather(
-                *(self._safe_close(ws) for ws in stale),
-                return_exceptions=True,
-            )
-
-        if hit is not None:
-            view = AgentWorkspaceView(hit, agent_id)
-            await sync_workspace_state(
-                view,
-                expected_mcps=agent_mcps or [],
-                expected_mcp_assets=agent_mcp_assets or [],
-                expected_skills=agent_skill_assets or [],
-                manager_default_mcps=self._default_mcps,
-                manager_skill_paths=self._skill_paths,
-            )
-            return view
-
-        async with self._lock:
-            cached = self._cache.get(workspace_id)
-            if cached is not None:
-                ws, _ = cached
-                needs_rebuild = await self._workspace_requires_rebuild(
-                    workspace_id=workspace_id,
-                    user_id=user_id,
-                    agent_id=agent_id,
-                )
-                is_healthy = False if needs_rebuild else await ws.is_runtime_healthy()
-                if needs_rebuild or not is_healthy:
-                    self._cache.pop(workspace_id, None)
-                    await self._safe_close(ws)
-                else:
-                    self._cache[workspace_id] = (ws, time.monotonic())
-                    view = AgentWorkspaceView(ws, agent_id)
-                    await sync_workspace_state(
-                        view,
-                        expected_mcps=agent_mcps or [],
-                        expected_mcp_assets=agent_mcp_assets or [],
-                        expected_skills=agent_skill_assets or [],
-                        manager_default_mcps=self._default_mcps,
-                        manager_skill_paths=self._skill_paths,
-                    )
-                    return view
-
-            ws = await self._build_workspace(workspace_id, user_id, agent_id)
-            await ws.initialize()
-            view = AgentWorkspaceView(ws, agent_id)
-            await sync_workspace_state(
-                view,
-                expected_mcps=agent_mcps or [],
-                expected_mcp_assets=agent_mcp_assets or [],
-                expected_skills=agent_skill_assets or [],
-                manager_default_mcps=self._default_mcps,
-                manager_skill_paths=self._skill_paths,
-            )
-            self._cache[workspace_id] = (ws, time.monotonic())
-            return view
+    ) -> bool:
+        if not isinstance(entry.workspace, SRTWorkspace):
+            return False
+        if not entry.state.workspace_available:
+            return False
+        needs_rebuild = await self._workspace_requires_rebuild(
+            workspace_id=workspace_id,
+            user_id=user_id,
+            agent_id=agent_id,
+        )
+        if needs_rebuild:
+            return True
+        try:
+            return not await entry.workspace.is_runtime_healthy()
+        except Exception:  # noqa: BLE001
+            return True
 
     @staticmethod
     async def _safe_close(ws: SRTWorkspace) -> None:

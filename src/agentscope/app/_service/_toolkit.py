@@ -9,11 +9,16 @@ from .._manager import (
 from ..message_bus import MessageBus
 from .._tools import (
     AgentCreate,
+    CallMCPTool,
     ConfirmToolCalls,
     CreateTestSession,
+    DownloadAttachment,
     ImportAgentPackage,
     InterruptSession,
+    ReadAttachment,
+    ReadMCPToolSchema,
     RequestSandboxAccess,
+    Skill,
     SendSessionHint,
     SendSessionMessage,
     SendMessage,
@@ -26,6 +31,7 @@ from .._tools import (
     TeamCreate,
     TeamDelete,
     TeamSay,
+    UseMCP,
     WaitNewMessages,
 )
 from .._types import AgentToolFactory, SubAgentTemplate
@@ -43,18 +49,22 @@ from ...tool import (
     TaskUpdate,
     Toolkit,
 )
-from ...workspace import AgentWorkspaceView, WorkspaceBase
+from ...workspace import AgentWorkspaceContext, WorkspaceBase
 from ...workspace._srt._srt_workspace import SRTWorkspace
+from ._attachment_store import AttachmentStore
 
 if TYPE_CHECKING:
     from ._agent_asset_store import AgentAssetStore
     from ._chat import ChatService
+    from ._fixed_mcp_catalog import FixedMCPCatalog
+    from ._fixed_skill_catalog import FixedSkillCatalog
+    from ._session_mcporter import SessionMcporter
 
 
 async def get_toolkit(
     *,
     storage: StorageBase,
-    workspace: WorkspaceBase,
+    workspace: AgentWorkspaceContext,
     scheduler_manager: SchedulerManager,
     background_task_manager: BackgroundTaskManager,
     message_bus: MessageBus,
@@ -65,6 +75,9 @@ async def get_toolkit(
     agent_record: AgentRecord,
     session_record: SessionRecord,
     agent_asset_store: "AgentAssetStore | None" = None,
+    fixed_mcp_catalog: "FixedMCPCatalog | None" = None,
+    fixed_skill_catalog: "FixedSkillCatalog | None" = None,
+    session_mcporter: "SessionMcporter | None" = None,
     extra_factory: AgentToolFactory | None = None,
     sub_agent_templates: dict[str, SubAgentTemplate] | None = None,
     channel_tools: list[ToolBase] | None = None,
@@ -107,7 +120,7 @@ async def get_toolkit(
             Application storage backend; needed by team tools to read
             fresh team / session state at call time, and by schedule
             tools.
-        workspace (`WorkspaceBase`):
+        workspace (`AgentWorkspaceContext`):
             Pre-resolved per-session workspace (caller resolves it
             via :meth:`WorkspaceManagerBase.get_workspace`). Used here
             for tool / skill / MCP discovery.
@@ -148,6 +161,9 @@ optional):
     enabled_builtin_tool_groups = set(
         agent_record.data.react_config.enabled_builtin_tool_groups,
     )
+    attachment_store = getattr(chat_service, "_attachment_store", None)
+    if attachment_store is None:
+        attachment_store = AttachmentStore()
 
     builtin_tool_groups = {
         "read": {"Glob", "Grep", "Read"},
@@ -185,6 +201,45 @@ optional):
                 session_id=session_record.id,
             ),
         )
+
+    if fixed_skill_catalog is not None and fixed_skill_catalog.list_entries():
+        tools.append(
+            Skill(
+                workspace=workspace,
+                catalog=fixed_skill_catalog,
+            ),
+        )
+    if fixed_mcp_catalog is not None and session_mcporter is not None:
+        tools.extend(
+            [
+                UseMCP(
+                    workspace=workspace,
+                    session_mcporter=session_mcporter,
+                    catalog=fixed_mcp_catalog,
+                ),
+                ReadMCPToolSchema(
+                    workspace=workspace,
+                    session_mcporter=session_mcporter,
+                    catalog=fixed_mcp_catalog,
+                ),
+                CallMCPTool(
+                    workspace=workspace,
+                    session_mcporter=session_mcporter,
+                    catalog=fixed_mcp_catalog,
+                ),
+            ],
+        )
+    tools.append(
+        ReadAttachment(
+            attachment_store=attachment_store,
+        ),
+    )
+    tools.append(
+        DownloadAttachment(
+            workspace=workspace,
+            attachment_store=attachment_store,
+        ),
+    )
 
     # Planning tools — always on.
     tools += [TaskCreate(), TaskList(), TaskGet(), TaskUpdate()]
@@ -374,18 +429,14 @@ optional):
 
     return Toolkit(
         tools=tools,
-        skills_or_loaders=await workspace.list_skills(),
-        mcps=[
-            client
-            for client in await workspace.list_mcps()
-            if client.connection_status == "connected"
-        ],
+        skills_or_loaders=[],
+        mcps=[],
     )
 
 
-def _detect_sandbox_type(workspace: WorkspaceBase) -> str | None:
+def _detect_sandbox_type(workspace: AgentWorkspaceContext | WorkspaceBase) -> str | None:
     """Return the sandbox type for the current workspace when supported."""
-    runtime = workspace._runtime if isinstance(workspace, AgentWorkspaceView) else workspace
+    runtime = workspace.runtime if isinstance(workspace, AgentWorkspaceContext) else workspace
     if isinstance(runtime, SRTWorkspace):
         return "srt"
     return None

@@ -16,9 +16,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from .._service._agent_asset_store import AgentAssetStore
 from ..deps import (
-    get_agent_asset_store,
     get_current_user_id,
     get_storage,
     get_workspace_manager,
@@ -40,7 +38,8 @@ from ...mcp import MCPClient
 from ...skill import Skill
 from ...tool import DirEntry, LocalBackend
 from ...tool._builtin._read import Read
-from ...workspace import DockerBackend, E2BBackend, WorkspaceBase
+from ...workspace import AgentWorkspaceContext, DockerBackend, E2BBackend, WorkspaceBase
+from ...workspace._context import list_agent_mcps, list_agent_skills, reconnect_agent_mcp
 
 workspace_router = APIRouter(prefix="/workspace", tags=["workspace"])
 _DOWNLOAD_CHUNK_SIZE = 1024 * 1024
@@ -191,8 +190,7 @@ async def _resolve_agent_workspace(
     session_id: str,
     storage: StorageBase,
     workspace_manager: WorkspaceManagerBase,
-    asset_store: AgentAssetStore,
-) -> tuple[AgentRecord, WorkspaceBase]:
+) -> tuple[AgentRecord, AgentWorkspaceContext]:
     """Resolve the current agent record and synchronized workspace."""
     agent_record = await storage.get_agent(user_id, agent_id)
     if agent_record is None:
@@ -206,22 +204,11 @@ async def _resolve_agent_workspace(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Session {session_id!r} not found.",
         )
-    resolved_mcp_assets = [
-        asset.model_copy(update={"dir": asset_store.resolve_dir(asset.dir)})
-        for asset in agent_record.data.mcp_assets
-    ]
-    resolved_skills = [
-        skill.model_copy(update={"dir": asset_store.resolve_dir(skill.dir)})
-        for skill in agent_record.data.skills
-    ]
     workspace = await workspace_manager.get_workspace(
         user_id,
         agent_id,
         session_id,
         session_record.config.workspace_id,
-        agent_mcps=agent_record.data.mcps,
-        agent_mcp_assets=resolved_mcp_assets,
-        agent_skill_assets=resolved_skills,
     )
     return agent_record, workspace
 
@@ -741,7 +728,6 @@ async def list_mcps(
     user_id: str = Depends(get_current_user_id),
     storage: StorageBase = Depends(get_storage),
     workspace_manager: WorkspaceManagerBase = Depends(get_workspace_manager),
-    asset_store: AgentAssetStore = Depends(get_agent_asset_store),
 ) -> list[MCPClientStatus]:
     """Return all MCP clients with live tool list and health status."""
     _, workspace = await _resolve_agent_workspace(
@@ -750,9 +736,8 @@ async def list_mcps(
         session_id,
         storage,
         workspace_manager,
-        asset_store,
     )
-    clients = await workspace.list_mcps()
+    clients = await list_agent_mcps(workspace)
 
     results = [await _build_mcp_status(client) for client in clients]
 
@@ -796,7 +781,6 @@ async def reconnect_mcp(
     user_id: str = Depends(get_current_user_id),
     storage: StorageBase = Depends(get_storage),
     workspace_manager: WorkspaceManagerBase = Depends(get_workspace_manager),
-    asset_store: AgentAssetStore = Depends(get_agent_asset_store),
 ) -> MCPClientStatus:
     """Reconnect one MCP in the current workspace and return its status."""
     _, workspace = await _resolve_agent_workspace(
@@ -805,10 +789,9 @@ async def reconnect_mcp(
         session_id,
         storage,
         workspace_manager,
-        asset_store,
     )
     try:
-        client = await workspace.reconnect_mcp(name)
+        client = await reconnect_agent_mcp(workspace, name)
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -829,7 +812,6 @@ async def list_skills(
     user_id: str = Depends(get_current_user_id),
     storage: StorageBase = Depends(get_storage),
     workspace_manager: WorkspaceManagerBase = Depends(get_workspace_manager),
-    asset_store: AgentAssetStore = Depends(get_agent_asset_store),
 ) -> list[Skill]:
     """Return all skills available in the session's workspace."""
     _, workspace = await _resolve_agent_workspace(
@@ -838,9 +820,8 @@ async def list_skills(
         session_id,
         storage,
         workspace_manager,
-        asset_store,
     )
-    return await workspace.list_skills()
+    return await list_agent_skills(workspace)
 
 
 # ---------------------------------------------------------------------------
@@ -995,7 +976,6 @@ async def list_workspace_files(
     user_id: str = Depends(get_current_user_id),
     storage: StorageBase = Depends(get_storage),
     workspace_manager: WorkspaceManagerBase = Depends(get_workspace_manager),
-    asset_store: AgentAssetStore = Depends(get_agent_asset_store),
 ) -> list[WorkspaceFileEntry]:
     """Return one directory level from the current workspace root."""
     _, workspace = await _resolve_agent_workspace(
@@ -1004,7 +984,6 @@ async def list_workspace_files(
         session_id,
         storage,
         workspace_manager,
-        asset_store,
     )
     relative_path = _normalize_relative_workspace_path(workspace, path)
     workspace_root, target_path = _resolve_workspace_target_path(workspace, relative_path)
@@ -1077,7 +1056,6 @@ async def download_workspace_file(
     user_id: str = Depends(get_workspace_download_user_id),
     storage: StorageBase = Depends(get_storage),
     workspace_manager: WorkspaceManagerBase = Depends(get_workspace_manager),
-    asset_store: AgentAssetStore = Depends(get_agent_asset_store),
 ) -> StreamingResponse:
     """Download one workspace file or one zipped workspace directory."""
     _, workspace = await _resolve_agent_workspace(
@@ -1086,7 +1064,6 @@ async def download_workspace_file(
         session_id,
         storage,
         workspace_manager,
-        asset_store,
     )
     relative_path = _normalize_relative_workspace_path(workspace, path)
     workspace_root, target_path = _resolve_workspace_target_path(workspace, relative_path)
@@ -1142,7 +1119,6 @@ async def preview_workspace_file(
     user_id: str = Depends(get_workspace_download_user_id),
     storage: StorageBase = Depends(get_storage),
     workspace_manager: WorkspaceManagerBase = Depends(get_workspace_manager),
-    asset_store: AgentAssetStore = Depends(get_agent_asset_store),
 ) -> StreamingResponse:
     """Preview one text or image file from the workspace root."""
     _, workspace = await _resolve_agent_workspace(
@@ -1151,7 +1127,6 @@ async def preview_workspace_file(
         session_id,
         storage,
         workspace_manager,
-        asset_store,
     )
     relative_path = _normalize_relative_workspace_path(workspace, path)
     if not relative_path:

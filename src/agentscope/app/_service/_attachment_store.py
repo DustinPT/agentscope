@@ -1,18 +1,23 @@
 # -*- coding: utf-8 -*-
-"""Workspace-backed attachment storage for chat messages."""
+"""App-level attachment storage independent of workspace state."""
 
 from __future__ import annotations
 
+import aiofiles
+import aiofiles.os
+import aiofiles.ospath
 import base64
+import logging
 import mimetypes
+import os
 import re
+import shutil
 import tempfile
 from copy import deepcopy
 from pathlib import Path, PurePath
 from typing import Any
 from urllib.parse import parse_qsl, quote, unquote, urlencode, urlparse, urlunparse
 
-import aiofiles
 from fastapi import Request
 
 from ...formatter import FormatterBase
@@ -25,16 +30,20 @@ from ...message import (
     ToolResultBlock,
     URLSource,
 )
-from ...workspace import WorkspaceBase
+
+logger = logging.getLogger(__name__)
 
 
 class AttachmentStore:
-    """Persist chat attachments inside the current workspace."""
+    """Persist chat attachments in a service-level local storage root."""
 
     _SCHEME = "attachment"
     _ATTACHMENT_ROOT = "attachments"
     _DEFAULT_FILE_STEM = "attachment"
     _INVALID_FILENAME_PATTERN = re.compile(r"[\x00-\x1f\x7f]+")
+
+    def __init__(self, root_dir: str = ".attachments") -> None:
+        self._root_dir = os.path.abspath(root_dir)
 
     def _build_attachment_uri(
         self,
@@ -45,6 +54,20 @@ class AttachmentStore:
     ) -> str:
         encoded_name = quote(attachment_name, safe="")
         return f"{self._SCHEME}://{session_id}/{message_id}/{encoded_name}"
+
+    def build_attachment_uri(
+        self,
+        *,
+        session_id: str,
+        message_id: str,
+        attachment_name: str,
+    ) -> str:
+        """Public wrapper for building one internal attachment URI."""
+        return self._build_attachment_uri(
+            session_id=session_id,
+            message_id=message_id,
+            attachment_name=attachment_name,
+        )
 
     def _parse_attachment_uri(
         self,
@@ -57,6 +80,25 @@ class AttachmentStore:
         if not parsed.netloc or len(path_parts) != 2:
             return None
         return parsed.netloc, path_parts[0], unquote(path_parts[1])
+
+    def parse_attachment_reference(
+        self,
+        reference: str,
+    ) -> tuple[str, str, str] | None:
+        """Parse an internal URI or public download URL into attachment ids."""
+        parsed = self._parse_attachment_uri(reference)
+        if parsed is not None:
+            return parsed
+
+        url = urlparse(reference)
+        path_parts = [part for part in url.path.split("/") if part]
+        if len(path_parts) >= 4 and path_parts[-4] == "attachments":
+            return (
+                path_parts[-3],
+                path_parts[-2],
+                unquote(path_parts[-1]),
+            )
+        return None
 
     def _build_public_download_path(
         self,
@@ -79,9 +121,7 @@ class AttachmentStore:
         parsed = urlparse(url)
         query = dict(parse_qsl(parsed.query, keep_blank_values=True))
         query["user_id"] = user_id
-        return urlunparse(
-            parsed._replace(query=urlencode(query)),
-        )
+        return urlunparse(parsed._replace(query=urlencode(query)))
 
     @staticmethod
     def guess_media_type(
@@ -92,42 +132,30 @@ class AttachmentStore:
         guessed, _ = mimetypes.guess_type(filename)
         return guessed or fallback
 
-    @staticmethod
-    def _session_root(
-        workspace: WorkspaceBase,
-    ) -> str:
-        return workspace.get_backend().join_path(
-            workspace.workdir,
-            "sessions",
-        )
+    def _session_root(self, session_id: str) -> str:
+        return os.path.join(self._root_dir, session_id)
 
     def _message_attachment_root(
         self,
-        workspace: WorkspaceBase,
         *,
         session_id: str,
         message_id: str,
     ) -> str:
-        backend = workspace.get_backend()
-        return backend.join_path(
-            self._session_root(workspace),
-            session_id,
+        return os.path.join(
+            self._session_root(session_id),
             self._ATTACHMENT_ROOT,
             message_id,
         )
 
     def _attachment_path(
         self,
-        workspace: WorkspaceBase,
         *,
         session_id: str,
         message_id: str,
         attachment_name: str,
     ) -> str:
-        backend = workspace.get_backend()
-        return backend.join_path(
+        return os.path.join(
             self._message_attachment_root(
-                workspace,
                 session_id=session_id,
                 message_id=message_id,
             ),
@@ -180,16 +208,36 @@ class AttachmentStore:
             and file_path.name.startswith("agentscope-")
         )
 
+    async def _ensure_dir(self, path: str) -> None:
+        await aiofiles.os.makedirs(path, exist_ok=True)
+
+    async def _file_exists(self, path: str) -> bool:
+        return await aiofiles.ospath.exists(path)
+
+    async def _read_file(self, path: str) -> bytes:
+        async with aiofiles.open(path, mode="rb") as file_obj:
+            return await file_obj.read()
+
+    async def _write_file(self, path: str, payload: bytes) -> None:
+        await self._ensure_dir(os.path.dirname(path))
+        async with aiofiles.open(path, mode="wb") as file_obj:
+            await file_obj.write(payload)
+
+    async def _copy_local_file(self, source_path: str, target_path: str) -> None:
+        await self._ensure_dir(os.path.dirname(target_path))
+        async with aiofiles.open(source_path, mode="rb") as source_obj:
+            async with aiofiles.open(target_path, mode="wb") as target_obj:
+                while chunk := await source_obj.read(1024 * 1024):
+                    await target_obj.write(chunk)
+
     async def _select_stored_name(
         self,
-        workspace: WorkspaceBase,
         *,
         session_id: str,
         message_id: str,
         preferred_name: str,
         payload: bytes | None,
-    ) -> str:
-        backend = workspace.get_backend()
+    ) -> tuple[str, bool]:
         stem = PurePath(preferred_name).stem or self._DEFAULT_FILE_STEM
         suffix = PurePath(preferred_name).suffix
 
@@ -197,21 +245,16 @@ class AttachmentStore:
         index = 1
         while True:
             candidate_path = self._attachment_path(
-                workspace,
                 session_id=session_id,
                 message_id=message_id,
                 attachment_name=candidate,
             )
-            if not await backend.file_exists(candidate_path):
-                return candidate
+            if not await self._file_exists(candidate_path):
+                return candidate, False
             if payload is not None:
-                existing = await backend.read_file(candidate_path)
+                existing = await self._read_file(candidate_path)
                 if existing == payload:
-                    return candidate
-            else:
-                index += 1
-                candidate = f"{stem}-{index}{suffix}"
-                continue
+                    return candidate, True
             index += 1
             candidate = f"{stem}-{index}{suffix}"
 
@@ -229,7 +272,6 @@ class AttachmentStore:
         self,
         block: DataBlock,
         *,
-        workspace: WorkspaceBase,
         session_id: str,
         message_id: str,
     ) -> DataBlock:
@@ -242,7 +284,7 @@ class AttachmentStore:
             local_path = self._extract_local_file_path(str(source.url))
             if local_path is None:
                 return block
-            payload = None
+            payload = await self._read_file(local_path)
         else:
             payload = self._decode_base64_data(source.data)
 
@@ -250,33 +292,33 @@ class AttachmentStore:
             block.name or (Path(local_path).name if local_path else None),
             media_type=block.source.media_type,
         )
-        stored_name = await self._select_stored_name(
-            workspace,
+        stored_name, reused_existing = await self._select_stored_name(
             session_id=session_id,
             message_id=message_id,
             preferred_name=preferred_name,
             payload=payload,
         )
-        backend = workspace.get_backend()
-        await backend.ensure_dir(
-            self._message_attachment_root(
-                workspace,
-                session_id=session_id,
-                message_id=message_id,
-            ),
-        )
+        if reused_existing:
+            logger.warning(
+                "Reused existing attachment during persistence fallback",
+                extra={
+                    "session_id": session_id,
+                    "message_id": message_id,
+                    "source_kind": (
+                        "local_file" if local_path is not None else "base64"
+                    ),
+                    "preferred_name": preferred_name,
+                    "reused_name": stored_name,
+                },
+            )
         target_path = self._attachment_path(
-            workspace,
             session_id=session_id,
             message_id=message_id,
             attachment_name=stored_name,
         )
         if local_path is not None:
             try:
-                await backend.write_stream(
-                    target_path,
-                    self._stream_local_file(local_path),
-                )
+                await self._copy_local_file(local_path, target_path)
             finally:
                 if self._is_transient_local_file(local_path):
                     try:
@@ -284,7 +326,7 @@ class AttachmentStore:
                     except OSError:
                         pass
         else:
-            await backend.write_file(target_path, payload)
+            await self._write_file(target_path, payload)
         return block.model_copy(
             update={
                 "source": URLSource(
@@ -297,6 +339,20 @@ class AttachmentStore:
                 ),
             },
             deep=True,
+        )
+
+    async def persist_data_block(
+        self,
+        block: DataBlock,
+        *,
+        session_id: str,
+        message_id: str,
+    ) -> DataBlock:
+        """Persist one standalone data block and return an attachment URI block."""
+        return await self._persist_data_block(
+            block,
+            session_id=session_id,
+            message_id=message_id,
         )
 
     async def _transform_message_blocks(
@@ -354,31 +410,44 @@ class AttachmentStore:
         self,
         message: Msg,
         *,
-        workspace: WorkspaceBase,
         session_id: str,
     ) -> Msg:
-        """Persist message attachments to workspace and store references."""
+        """Persist message attachments and replace them with attachment URIs."""
         return await self._transform_message_blocks(
             message,
             transform_data_block=lambda block, **_: self._persist_data_block(
                 block,
-                workspace=workspace,
                 session_id=session_id,
                 message_id=message.id,
             ),
         )
 
+    async def write_attachment_bytes(
+        self,
+        *,
+        session_id: str,
+        message_id: str,
+        attachment_name: str,
+        payload: bytes,
+    ) -> str:
+        """Write one attachment payload directly to storage and return its path."""
+        target_path = self._attachment_path(
+            session_id=session_id,
+            message_id=message_id,
+            attachment_name=attachment_name,
+        )
+        await self._write_file(target_path, payload)
+        return target_path
+
     async def resolve_attachment_path(
         self,
-        workspace: WorkspaceBase,
         *,
         session_id: str,
         message_id: str,
         attachment_name: str,
     ) -> str:
-        """Return the absolute workspace path of an attachment."""
+        """Return the absolute local path of one attachment."""
         return self._attachment_path(
-            workspace,
             session_id=session_id,
             message_id=message_id,
             attachment_name=attachment_name,
@@ -386,16 +455,14 @@ class AttachmentStore:
 
     async def read_attachment_bytes(
         self,
-        workspace: WorkspaceBase,
         *,
         session_id: str,
         message_id: str,
         attachment_name: str,
     ) -> bytes:
-        """Read attachment bytes from workspace."""
-        return await workspace.get_backend().read_file(
+        """Read one attachment from the app-level store."""
+        return await self._read_file(
             self._attachment_path(
-                workspace,
                 session_id=session_id,
                 message_id=message_id,
                 attachment_name=attachment_name,
@@ -406,7 +473,6 @@ class AttachmentStore:
         self,
         block: DataBlock,
         *,
-        workspace: WorkspaceBase,
         formatter: FormatterBase | None,
         in_tool_result: bool,
     ) -> DataBlock:
@@ -419,7 +485,6 @@ class AttachmentStore:
 
         session_id, message_id, attachment_name = parsed_ref
         path = await self.resolve_attachment_path(
-            workspace,
             session_id=session_id,
             message_id=message_id,
             attachment_name=attachment_name,
@@ -428,12 +493,8 @@ class AttachmentStore:
         if formatter is not None:
             if in_tool_result:
                 prefer_binary = (
-                    formatter.supports_tool_result_media(
-                        block.source.media_type,
-                    )
-                    or formatter.supports_input_media(
-                        block.source.media_type,
-                    )
+                    formatter.supports_tool_result_media(block.source.media_type)
+                    or formatter.supports_input_media(block.source.media_type)
                 )
             else:
                 prefer_binary = formatter.supports_input_media(
@@ -441,7 +502,6 @@ class AttachmentStore:
                 )
         if prefer_binary:
             payload = await self.read_attachment_bytes(
-                workspace,
                 session_id=session_id,
                 message_id=message_id,
                 attachment_name=attachment_name,
@@ -469,7 +529,6 @@ class AttachmentStore:
         self,
         messages: list[Msg],
         *,
-        workspace: WorkspaceBase,
         formatter: FormatterBase | None,
     ) -> list[Msg]:
         """Expand attachment references for one model call."""
@@ -480,7 +539,6 @@ class AttachmentStore:
                     deepcopy(message),
                     transform_data_block=lambda block, *, in_tool_result: self._materialize_data_block_for_model(
                         block,
-                        workspace=workspace,
                         formatter=formatter,
                         in_tool_result=in_tool_result,
                     ),
@@ -518,10 +576,10 @@ class AttachmentStore:
                 public_url = self._append_user_id_query(
                     str(
                         request.url_for(
-                        "download_attachment",
-                        session_id=session_id,
-                        message_id=message_id,
-                        attachment_name=attachment_name,
+                            "download_attachment",
+                            session_id=session_id,
+                            message_id=message_id,
+                            attachment_name=attachment_name,
                         ),
                     ),
                     resolved_user_id,
@@ -572,40 +630,35 @@ class AttachmentStore:
 
     async def prune_session_attachments(
         self,
-        workspace: WorkspaceBase,
         *,
         session_id: str,
         kept_message_ids: set[str],
     ) -> None:
         """Delete attachment directories that no longer belong to messages."""
-        backend = workspace.get_backend()
-        attachments_root = backend.join_path(
-            self._session_root(workspace),
-            session_id,
+        attachments_root = os.path.join(
+            self._session_root(session_id),
             self._ATTACHMENT_ROOT,
         )
-        if not await backend.is_dir(attachments_root):
+        if not os.path.isdir(attachments_root):
             return
-        for entry in await backend.list_dir(attachments_root):
+        for entry in os.listdir(attachments_root):
             if entry in kept_message_ids:
                 continue
-            await backend.exec_shell(
-                ["rm", "-rf", backend.join_path(attachments_root, entry)],
+            await aiofiles.os.wrap(shutil.rmtree)(
+                os.path.join(attachments_root, entry),
+                ignore_errors=True,
             )
 
     async def delete_session_attachments(
         self,
-        workspace: WorkspaceBase,
         *,
         session_id: str,
     ) -> None:
         """Delete every attachment for a session."""
-        backend = workspace.get_backend()
-        attachments_root = backend.join_path(
-            self._session_root(workspace),
-            session_id,
-            self._ATTACHMENT_ROOT,
-        )
-        if not await backend.is_dir(attachments_root):
+        session_root = self._session_root(session_id)
+        if not os.path.isdir(session_root):
             return
-        await backend.exec_shell(["rm", "-rf", attachments_root])
+        await aiofiles.os.wrap(shutil.rmtree)(
+            session_root,
+            ignore_errors=True,
+        )

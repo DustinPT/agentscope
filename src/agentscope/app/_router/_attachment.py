@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Attachment download router."""
 
+import os
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
@@ -9,11 +10,9 @@ from fastapi.responses import StreamingResponse
 from ..deps import (
     get_attachment_store,
     get_storage,
-    get_workspace_manager,
 )
 from .._service import AttachmentStore
 from ..storage import StorageBase
-from ..workspace_manager import WorkspaceManagerBase
 
 attachment_router = APIRouter(
     prefix="/attachments",
@@ -43,11 +42,11 @@ async def get_attachment_request_user_id(
 
 
 async def _stream_attachment_file(
-    workspace,
+    attachment_store: AttachmentStore,
     path: str,
 ):
-    """Yield one attachment from the workspace backend."""
-    async for chunk in workspace.get_backend().read_stream(path):
+    """Yield one attachment from local app storage."""
+    async for chunk in attachment_store._stream_local_file(path):
         yield chunk
 
 
@@ -62,10 +61,9 @@ async def download_attachment(
     attachment_name: str,
     user_id: str = Depends(get_attachment_request_user_id),
     storage: StorageBase = Depends(get_storage),
-    workspace_manager: WorkspaceManagerBase = Depends(get_workspace_manager),
     attachment_store: AttachmentStore = Depends(get_attachment_store),
 ) -> StreamingResponse:
-    """Proxy one attachment from the session workspace to the client."""
+    """Proxy one attachment from app storage to the client."""
     session = await storage.get_session_meta(user_id, session_id)
     if session is None:
         raise HTTPException(
@@ -73,15 +71,8 @@ async def download_attachment(
             detail=f"Session '{session_id}' not found.",
         )
 
-    workspace = await workspace_manager.get_workspace(
-        user_id,
-        session.agent_id,
-        session.id,
-        session.config.workspace_id,
-    )
     try:
         path = await attachment_store.resolve_attachment_path(
-            workspace,
             session_id=session_id,
             message_id=message_id,
             attachment_name=attachment_name,
@@ -91,8 +82,7 @@ async def download_attachment(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Attachment not found.",
         ) from exc
-    entry = await workspace.get_backend().stat(path)
-    if entry is None or entry.is_dir:
+    if not os.path.isfile(path):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Attachment not found.",
@@ -105,7 +95,7 @@ async def download_attachment(
         ),
     }
     return StreamingResponse(
-        _stream_attachment_file(workspace, path),
+        _stream_attachment_file(attachment_store, path),
         media_type=attachment_store.guess_media_type(filename),
         headers=headers,
     )

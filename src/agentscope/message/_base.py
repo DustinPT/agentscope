@@ -414,7 +414,11 @@ class Msg(BaseModel):
                         )
                     )
                     block.output.append(
-                        DataBlock(id=event.block_id, source=src),
+                        DataBlock(
+                            id=event.block_id,
+                            source=src,
+                            name=event.name,
+                        ),
                     )
 
             case EventType.TOOL_RESULT_END:
