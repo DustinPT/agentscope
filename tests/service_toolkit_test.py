@@ -61,10 +61,6 @@ class _FakeWorkspace:
         """Return the configured workspace skills."""
         return list(self._skills)
 
-    async def list_mcps(self) -> list:
-        """Return the configured workspace MCP descriptors."""
-        return list(self._mcps)
-
 
 class _NullBus:
     """``MessageBus`` placeholder. Team tools only carry the reference;

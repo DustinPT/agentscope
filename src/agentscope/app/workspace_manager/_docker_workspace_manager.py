@@ -85,11 +85,11 @@ class DockerWorkspaceManager(WorkspaceManagerBase):
                 Major Node.js version (e.g. ``"20"``) to bake into
                 the image.
             extra_pip (`list[str] | None`, optional):
-                Extra Python packages to install into the gateway
-                venv at image-build time.
+                Extra Python packages to install into the container's
+                workspace venv at image-build time.
             gateway_port (`int`, defaults to `DEFAULT_GATEWAY_PORT`):
-                TCP port the in-container gateway listens on (always
-                exposed to a randomly assigned host port).
+                Legacy field kept for config compatibility. Docker
+                workspaces no longer expose an MCP gateway port.
             env (`dict[str, str] | None`, optional):
                 Environment variables to set inside every workspace's
                 container.
@@ -175,8 +175,8 @@ class DockerWorkspaceManager(WorkspaceManagerBase):
 
         On miss the manager calls ``DockerWorkspace(workspace_id=…)``
         with a deterministic workdir derived from ``(user_id,
-        agent_id)``. Image build, container creation and gateway
-        startup all happen inside the workspace's ``initialize``.
+        agent_id)``. Image build and container creation both happen
+        inside the workspace's ``initialize``.
 
         Eviction of idle workspaces is *not* performed here — the
         background sweeper started by :meth:`__aenter__` handles that.

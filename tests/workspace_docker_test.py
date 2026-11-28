@@ -697,15 +697,18 @@ class TestDockerWorkspaceLifecycle(IsolatedAsyncioTestCase):
         self.assertIsNone(ws._container)
         self.assertIsNone(ws._client)
 
-    async def test_list_mcps_empty(self) -> None:
-        """No MCPs registered → ``list_mcps`` returns an empty list."""
+    async def test_workspace_mcp_methods_removed(self) -> None:
+        """DockerWorkspace no longer exposes direct MCP management methods."""
         ws = DockerWorkspace(
             workspace_id=self.workspace_id,
             workdir=self.temp_dir.name,
         )
         try:
             await ws.initialize()
-            self.assertListEqual(await ws.list_mcps(), [])
+            self.assertFalse(hasattr(ws, "list_mcps"))
+            self.assertFalse(hasattr(ws, "add_mcp"))
+            self.assertFalse(hasattr(ws, "remove_mcp"))
+            self.assertFalse(hasattr(ws, "reconnect_mcp"))
         finally:
             await ws.close()
 

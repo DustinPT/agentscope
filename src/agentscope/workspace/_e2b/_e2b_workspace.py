@@ -1,38 +1,5 @@
 # -*- coding: utf-8 -*-
-"""E2BWorkspace — sandboxed workspace backed by an E2B cloud sandbox.
-
-Architecture
-------------
-
-Mirrors :class:`agentscope.workspace.DockerWorkspace` but swaps the
-Docker engine for the E2B SDK (``e2b.AsyncSandbox``):
-
-* **Lifecycle.** ``initialize()`` looks up an existing sandbox by
-  metadata and either resumes it (``connect(sandbox_id=...)``
-  auto-resumes paused sandboxes) or creates a fresh one and runs the
-  bootstrap shell sequence. ``close()`` calls ``sandbox.pause()`` so
-  the sandbox filesystem (skills, ``.mcp``, sessions, data) survives
-  for the next ``initialize()``. There is no ``kill()`` path in this
-  iteration.
-* **Persistence.** Sandbox filesystem state is the persistence layer —
-  there is no host-side ``workdir`` parameter. Pausing keeps the disk;
-  resuming brings it back wholesale.
-* **Bootstrap.** First-time provisioning installs uv + a gateway venv
-  + agentscope (``--no-deps``) and uploads the gateway script. We
-  detect whether bootstrap has already happened via a single
-  ``files.exists(GATEWAY_SCRIPT)`` probe so the cost is paid exactly
-  once per sandbox lifetime.
-* **MCP gateway.** Identical to Docker: a FastAPI process inside the
-  sandbox, host-side talks to it over HTTPS via E2B's proxy
-  (``sandbox.get_host(port)`` + ``X-Access-Token`` header).
-* **Service-layer index.** The host stores only ``workspace_id``;
-  the sandbox carries ``METADATA_WORKSPACE_ID_KEY = workspace_id`` in
-  its E2B metadata. Manager code calls ``AsyncSandbox.list(query=...)``
-  with that filter to find the sandbox on cache miss.
-
-Configuration is per-instance: every workspace owns one sandbox. The
-manager handles cache, TTL eviction and metadata-based reattachment.
-"""
+"""E2BWorkspace — sandboxed workspace backed by an E2B cloud sandbox."""
 import asyncio
 import base64
 import hashlib
@@ -49,7 +16,6 @@ from typing import Any
 from pydantic import AnyUrl
 
 from ..._logging import logger
-from ...mcp import MCPClient
 from ...message import (
     Base64Source,
     DataBlock,
@@ -60,37 +26,23 @@ from ...message import (
 )
 from ...tool import ToolBase
 from .._base import WorkspaceBase
-from .._gateway_client import (
-    GatewayClient,
-)
 from .._skill_index import SkillIndexMixin
 from .._utils import (
     DEFAULT_WORKSPACE_INSTRUCTIONS,
-    _agentscope_version,
-    _is_released_install,
     _read_glob_helper_bytes,
-    _read_gateway_script_bytes,
 )
 from ._bootstrap import (
     DEFAULT_GATEWAY_PORT,
     DEFAULT_TEMPLATE,
     DEFAULT_TIMEOUT,
-    DEV_SRC_TAR,
-    GATEWAY_CONFIG,
     GATEWAY_HOME,
-    GATEWAY_LOG,
-    GATEWAY_SCRIPT,
-    GATEWAY_VENV_PY,
     METADATA_WORKSPACE_ID_KEY,
     SANDBOX_AGENTS_DIR,
     SANDBOX_DATA_DIR,
     SANDBOX_SESSIONS_DIR,
     SANDBOX_WORKDIR,
     bootstrap_commands,
-    build_source_tarball,
     log_bootstrap_attempt,
-    render_install_agentscope_cmd_dev,
-    render_install_agentscope_cmd_released,
 )
 from ._e2b_backend import E2BBackend
 
@@ -164,7 +116,8 @@ class E2BWorkspace(SkillIndexMixin, WorkspaceBase):
                 Sandbox keep-alive timeout passed to ``create`` /
                 ``connect``.
             gateway_port (`int`, defaults to `DEFAULT_GATEWAY_PORT`):
-                TCP port the in-sandbox gateway listens on.
+                Legacy field kept for config compatibility. E2B
+                workspaces no longer expose an MCP gateway port.
             env (`dict[str, str] | None`, optional):
                 Environment variables baked into the sandbox at
                 create time (``envs`` parameter on the SDK side).
@@ -174,8 +127,7 @@ class E2BWorkspace(SkillIndexMixin, WorkspaceBase):
                 for attaching ``user_id`` / ``agent_id`` for E2B
                 dashboard filtering.
             extra_pip (`list[str] | None`, optional):
-                Extra Python packages to install into the gateway
-                venv during bootstrap.
+                Reserved for compatibility with older configs.
             instructions (`str`, defaults to `_DEFAULT_INSTRUCTIONS`):
                 System-prompt fragment template returned by
                 :meth:`get_instructions`.
@@ -199,9 +151,6 @@ class E2BWorkspace(SkillIndexMixin, WorkspaceBase):
 
         # ── runtime state ───────────────────────────────────────
         self._sandbox: Any = None  # e2b.AsyncSandbox
-        self._gateway: GatewayClient | None = None
-        self._gateway_token: str = ""
-        self._loaded_agent_namespaces: set[str] = set()
         self._mcp_lock = asyncio.Lock()
         self._skill_lock = asyncio.Lock()
 
@@ -213,7 +162,7 @@ class E2BWorkspace(SkillIndexMixin, WorkspaceBase):
         return self._sandbox.sandbox_id if self._sandbox else None
 
     async def initialize(self) -> None:
-        """Reattach or create the sandbox, then start the gateway.
+        """Reattach or create the sandbox, then expose the backend.
 
         Steps:
 
@@ -222,18 +171,9 @@ class E2BWorkspace(SkillIndexMixin, WorkspaceBase):
            If found, ``AsyncSandbox.connect(sandbox_id=...)`` reattaches
            — it auto-resumes paused sandboxes.
         2. If not found, ``AsyncSandbox.create(...)`` provisions a
-           fresh sandbox tagged with our metadata and runs bootstrap
-           (uv → gateway venv → agentscope ``--no-deps`` → upload
-           gateway script).
+           fresh sandbox tagged with our metadata and runs bootstrap.
         3. If bootstrap output is missing on a reattached sandbox
-           (e.g. a previous bootstrap was interrupted), run bootstrap
-           again — detected by ``files.exists(GATEWAY_SCRIPT)``.
-        4. Mint a fresh gateway bearer token (not persisted).
-        5. Kill any leftover gateway process, drop a fresh
-           ``gateway.config.json`` into the sandbox, launch the
-           gateway, wait for ``/health``.
-        6. Agent-scoped MCPs / skills are restored lazily per
-           namespace when views bind to this runtime.
+           (e.g. a previous bootstrap was interrupted), run bootstrap again.
 
         Idempotent — a no-op when already alive.
         """
@@ -243,11 +183,8 @@ class E2BWorkspace(SkillIndexMixin, WorkspaceBase):
         await self._attach_or_create_sandbox()
         self._backend = E2BBackend(self._sandbox, SANDBOX_WORKDIR)
 
-        # If the gateway script is missing, the sandbox is fresh (or
-        # a prior bootstrap was interrupted). Re-running bootstrap is
-        # safe because every step is idempotent (mkdir -p, uv venv,
-        # uv pip install).
-        if not await self._sandbox.files.exists(GATEWAY_SCRIPT):
+        helper_path = self._glob_helper_path
+        if helper_path is not None and not await self._sandbox.files.exists(helper_path):
             # ``_exec`` pins ``cwd=SANDBOX_WORKDIR`` so the very first
             # bootstrap command (which itself is ``mkdir -p``) would
             # fail before it ran when the dir does not yet exist.
@@ -258,54 +195,14 @@ class E2BWorkspace(SkillIndexMixin, WorkspaceBase):
             )
             await self._run_bootstrap()
 
-        self._gateway_token = uuid.uuid4().hex
-
-        # Stop any stale gateway from a previous resume cycle. Each
-        # init mints a new bearer token, so an old gateway listening
-        # on the port would happily accept old-token requests but
-        # reject new ones — kill it before starting the new one.
-        await self._exec(
-            "pkill -f _mcp_gateway_app.py || true",
-        )
-
-        await self._write_gateway_config()
-        await self._start_gateway_process()
-
-        host = self._sandbox.get_host(self.gateway_port)
-        self._gateway = GatewayClient(
-            base_url=f"https://{host}",
-            token=self._gateway_token,
-            timeout=30.0,
-            extra_headers=self._sandbox_proxy_headers(),
-        )
-        await self._wait_for_gateway()
-
-        self._loaded_agent_namespaces = set()
-
         self.is_alive = True
 
     async def reset(self) -> None:
         """Return the workspace to an empty state.
 
-        Deregisters every agent-scoped MCP from the gateway and wipes
-        ``agents/``, ``sessions/``, ``data/``, and ``projects/``.
+        Wipes ``agents/``, ``sessions/``, ``data/``, and ``projects/``.
         """
         async with self._mcp_lock, self._skill_lock:
-            if self._gateway is not None:
-                for namespace in list(self._loaded_agent_namespaces):
-                    for gw_client in await self._gateway.list_mcps(
-                        namespace=namespace,
-                    ):
-                        try:
-                            await gw_client.close()
-                        except Exception as e:
-                            logger.warning(
-                                "MCP %r close failed during reset: %s",
-                                gw_client.name,
-                                e,
-                            )
-            self._loaded_agent_namespaces = set()
-
             paths = [
                 SANDBOX_SESSIONS_DIR,
                 SANDBOX_DATA_DIR,
@@ -321,20 +218,11 @@ class E2BWorkspace(SkillIndexMixin, WorkspaceBase):
 
         ``sandbox.pause()`` (not ``kill()``) keeps the sandbox's
         filesystem so the next :meth:`initialize` can reattach to it
-        via metadata lookup. The host-side gateway client is closed
-        first so its connection pool is released cleanly.
+        via metadata lookup.
 
         Errors during teardown are swallowed so ``close`` is always
         safe to call (e.g. from ``__aexit__``).
         """
-        if self._gateway is not None:
-            try:
-                await self._gateway.aclose()
-            except Exception:
-                pass
-            self._gateway = None
-        self._loaded_agent_namespaces = set()
-
         if self._sandbox is not None:
             try:
                 await self._sandbox.pause()
@@ -355,6 +243,11 @@ class E2BWorkspace(SkillIndexMixin, WorkspaceBase):
         always sees sandbox-internal paths.
         """
         return self.instructions
+
+    @property
+    def _glob_helper_path(self) -> str | None:
+        """Path of the standalone glob helper inside the sandbox."""
+        return f"{GATEWAY_HOME}/_glob_helper.py"
 
     def _default_agent_id(self) -> str:
         """Fallback namespace for direct workspace usage."""
@@ -384,163 +277,11 @@ class E2BWorkspace(SkillIndexMixin, WorkspaceBase):
             f"{shlex.quote(self._agent_mcps_dir(agent_id))}",
         )
 
-    async def _ensure_agent_namespace_loaded(self, agent_id: str) -> None:
-        """Restore one agent's persisted MCPs into the gateway once."""
-        if agent_id in self._loaded_agent_namespaces:
-            return
-        await self._ensure_agent_dirs(agent_id)
-        specs: list[dict[str, Any]] = []
-        try:
-            raw = await self._read(self._agent_mcp_file(agent_id))
-            specs = json.loads(raw.decode("utf-8"))
-        except FileNotFoundError:
-            specs = []
-        except Exception as e:
-            logger.warning(
-                "E2BWorkspace: failed to read %s: %s",
-                self._agent_mcp_file(agent_id),
-                e,
-            )
-        assert self._gateway is not None
-        for spec in specs:
-            client = self._gateway.make_client(spec, namespace=agent_id)
-            await client.connect()
-            if client.connection_status != "connected":
-                logger.warning(
-                    "E2BWorkspace: restored agent MCP %r in %s state: %s",
-                    spec.get("name", "?"),
-                    client.connection_status,
-                    client.connection_error,
-                )
-        if not specs:
-            await self._save_agent_mcp_file(agent_id)
-        self._loaded_agent_namespaces.add(agent_id)
-
-    async def _save_agent_mcp_file(self, agent_id: str) -> None:
-        """Persist one agent's registered MCP specs to its own ``.mcp``."""
-        assert self._gateway is not None
-        payload = json.dumps(
-            [
-                m.model_dump(mode="json")
-                for m in await self._gateway.list_mcps(namespace=agent_id)
-            ],
-            indent=2,
-            ensure_ascii=False,
-        )
-        try:
-            await self._ensure_agent_dirs(agent_id)
-            await self._sandbox.files.write(
-                self._agent_mcp_file(agent_id),
-                payload.encode("utf-8"),
-            )
-        except Exception as e:
-            logger.warning(
-                "E2BWorkspace: failed to save %s: %s",
-                self._agent_mcp_file(agent_id),
-                e,
-            )
-
     # ── tool / MCP / skill discovery ────────────────────────────
 
     async def list_tools(self) -> list[ToolBase]:
         """Built-in tools exposed by the workspace itself."""
         return await super().list_tools()
-
-    async def list_mcps(self) -> list[MCPClient]:
-        """Return MCPs for the direct-use default agent namespace."""
-        return await self._list_agent_mcps(self._default_agent_id())
-
-    async def _list_agent_mcps(
-        self,
-        agent_id: str,
-    ) -> list[MCPClient]:
-        """Return one gateway-backed MCP client per agent namespace."""
-        await self._ensure_agent_namespace_loaded(agent_id)
-        assert self._gateway is not None
-        return await self._gateway.list_mcps(namespace=agent_id)
-
-    # ── dynamic MCP management ──────────────────────────────────
-
-    async def add_mcp(self, mcp_client: MCPClient) -> None:
-        """Add an MCP to the direct-use default agent namespace."""
-        await self._add_agent_mcp(self._default_agent_id(), mcp_client)
-
-    async def _add_agent_mcp(
-        self,
-        agent_id: str,
-        mcp_client: MCPClient,
-    ) -> None:
-        """Register a new MCP server on the in-sandbox gateway.
-
-        Mirrors :meth:`DockerWorkspace.add_mcp` but persists ``.mcp``
-        unconditionally — the sandbox filesystem is always
-        persistent for E2B.
-        """
-        async with self._mcp_lock:
-            await self._ensure_agent_namespace_loaded(agent_id)
-            current = await self._list_agent_mcps(agent_id)
-            if any(client.name == mcp_client.name for client in current):
-                raise ValueError(
-                    f"MCP {mcp_client.name!r} already exists in workspace.",
-                )
-            spec = mcp_client.model_dump(mode="json")
-            assert self._gateway is not None
-            gw_client = self._gateway.make_client(spec, namespace=agent_id)
-            await gw_client.connect()
-            if gw_client.connection_status != "connected":
-                logger.warning(
-                    "E2BWorkspace: added MCP %r in %s state: %s",
-                    gw_client.name,
-                    gw_client.connection_status,
-                    gw_client.connection_error,
-                )
-            await self._save_agent_mcp_file(agent_id)
-
-    async def remove_mcp(self, name: str) -> None:
-        """Remove an MCP from the direct-use default agent namespace."""
-        await self._remove_agent_mcp(self._default_agent_id(), name)
-
-    async def reconnect_mcp(self, name: str) -> MCPClient:
-        """Reconnect an MCP in the direct-use default agent namespace."""
-        return await self._reconnect_agent_mcp(self._default_agent_id(), name)
-
-    async def _remove_agent_mcp(
-        self,
-        agent_id: str,
-        name: str,
-    ) -> None:
-        """Unregister an MCP server by name.
-
-        Mirrors :meth:`DockerWorkspace.remove_mcp`.
-        """
-        async with self._mcp_lock:
-            await self._ensure_agent_namespace_loaded(agent_id)
-            current = await self._list_agent_mcps(agent_id)
-            gw_client = next((client for client in current if client.name == name), None)
-            if gw_client is None:
-                logger.warning("MCP %r not found in workspace", name)
-                return
-            try:
-                await gw_client.close()
-            except Exception as e:
-                logger.warning("MCP %r close failed: %s", name, e)
-            await self._save_agent_mcp_file(agent_id)
-
-    async def _reconnect_agent_mcp(
-        self,
-        agent_id: str,
-        name: str,
-    ) -> MCPClient:
-        """Reconnect one gateway-backed MCP by name."""
-        async with self._mcp_lock:
-            await self._ensure_agent_namespace_loaded(agent_id)
-            current = await self._list_agent_mcps(agent_id)
-            gw_client = next((client for client in current if client.name == name), None)
-            if gw_client is None:
-                raise ValueError(f"MCP {name!r} not found in workspace.")
-            await gw_client.reconnect()
-            await self._save_agent_mcp_file(agent_id)
-            return gw_client
 
     # ── dynamic skill management ────────────────────────────────
 
@@ -844,45 +585,12 @@ class E2BWorkspace(SkillIndexMixin, WorkspaceBase):
             opts["domain"] = self.domain
         return opts
 
-    def _sandbox_proxy_headers(self) -> dict[str, str]:
-        """Headers required by the E2B proxy to reach the gateway port.
-
-        E2B's edge proxy gates non-default ports behind the
-        ``X-Access-Token`` header tied to the sandbox. The token is
-        exposed on the sandbox object as ``traffic_access_token``.
-        """
-        if self._sandbox is None:
-            return {}
-        token = getattr(self._sandbox, "traffic_access_token", None)
-        if not token:
-            return {}
-        return {"X-Access-Token": token}
-
     # ── internals: bootstrap ────────────────────────────────────
 
     async def _run_bootstrap(self) -> None:
-        """Provision a fresh sandbox: uv → venv → agentscope → script.
-
-        Each command runs through :meth:`_exec`; a non-zero exit
-        raises :class:`RuntimeError` with the captured stderr so
-        startup failures are visible in logs (mirroring the docker
-        build-tail strategy).
-        """
-        if _is_released_install():
-            log_bootstrap_attempt(self.workspace_id, "released")
-            install_cmd = render_install_agentscope_cmd_released(
-                _agentscope_version(),
-            )
-        else:
-            log_bootstrap_attempt(self.workspace_id, "dev")
-            tar_bytes = build_source_tarball()
-            await self._sandbox.files.write(DEV_SRC_TAR, tar_bytes)
-            install_cmd = render_install_agentscope_cmd_dev()
-
-        commands = bootstrap_commands(
-            extra_pip=self.extra_pip,
-            install_agentscope_cmd=install_cmd,
-        )
+        """Provision a fresh sandbox with shared tooling."""
+        log_bootstrap_attempt(self.workspace_id)
+        commands = bootstrap_commands()
         for cmd in commands:
             r = await self._exec(cmd, timeout=600.0)
             if not r.ok():
@@ -893,68 +601,9 @@ class E2BWorkspace(SkillIndexMixin, WorkspaceBase):
                     f"stdout: {r.stdout.decode(errors='replace')}",
                 )
 
-        # Upload the gateway script last so its presence is the
-        # idempotency marker we probe in :meth:`initialize`.
         await self._sandbox.files.write(
             f"{GATEWAY_HOME}/_glob_helper.py",
             _read_glob_helper_bytes(),
-        )
-        await self._sandbox.files.write(
-            GATEWAY_SCRIPT,
-            _read_gateway_script_bytes(),
-        )
-
-    # ── internals: gateway lifecycle ────────────────────────────
-
-    async def _restore_or_seed_mcps(self) -> list[MCPClient]:
-        """Legacy helper kept for compatibility; shared runtime starts empty."""
-        return []
-
-    async def _save_mcp_file(self) -> None:
-        """Persist MCPs for the direct-use default namespace."""
-        await self._save_agent_mcp_file(self._default_agent_id())
-
-    async def _write_gateway_config(self) -> None:
-        """Drop the gateway's ``--config`` JSON into the sandbox."""
-        cfg = {
-            "token": self._gateway_token,
-            "servers": [],
-        }
-        await self._exec(f"mkdir -p {shlex.quote(GATEWAY_HOME)}")
-        await self._sandbox.files.write(
-            GATEWAY_CONFIG,
-            json.dumps(cfg, indent=2, ensure_ascii=False).encode("utf-8"),
-        )
-
-    async def _start_gateway_process(self) -> None:
-        """Launch the gateway inside the sandbox as a detached process."""
-        cmd = (
-            f"nohup {shlex.quote(GATEWAY_VENV_PY)} -u "
-            f"{shlex.quote(GATEWAY_SCRIPT)} "
-            f"--config {shlex.quote(GATEWAY_CONFIG)} "
-            f"--port {self.gateway_port} "
-            f"> {shlex.quote(GATEWAY_LOG)} 2>&1 &"
-        )
-        await self._exec(cmd)
-
-    async def _wait_for_gateway(self, timeout: float = 30.0) -> None:
-        """Block until the gateway answers ``/health`` with 200."""
-        assert self._gateway is not None
-        deadline = asyncio.get_event_loop().time() + timeout
-        delay = 0.1
-        while asyncio.get_event_loop().time() < deadline:
-            if await self._gateway.health():
-                return
-            await asyncio.sleep(delay)
-            delay = min(delay * 1.5, 1.0)
-        try:
-            log = await self._read(GATEWAY_LOG)
-            tail = log[-2000:].decode(errors="replace")
-        except Exception:
-            tail = "<no gateway log available>"
-        raise RuntimeError(
-            f"gateway did not become healthy within {timeout}s. "
-            f"Tail of {GATEWAY_LOG}:\n{tail}",
         )
 
     async def _seed_skills(self) -> None:

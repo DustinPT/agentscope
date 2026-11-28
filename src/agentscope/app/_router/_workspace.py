@@ -17,12 +17,20 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from ..deps import (
+    get_agent_asset_store,
     get_current_user_id,
     get_storage,
     get_workspace_manager,
 )
+from .._service import AgentAssetStore
+from .._service._fixed_mcp_catalog import FixedMCPCatalog
+from .._service._session_mcporter import (
+    McporterCommandError,
+    SessionMcporter,
+)
 from ..workspace_manager import WorkspaceManagerBase
 from ..storage import (
+    AgentMCPAsset,
     AgentRecord,
     SandboxGrantResourceType,
     SandboxGrantScope,
@@ -39,7 +47,7 @@ from ...skill import Skill
 from ...tool import DirEntry, LocalBackend
 from ...tool._builtin._read import Read
 from ...workspace import AgentWorkspaceContext, DockerBackend, E2BBackend, WorkspaceBase
-from ...workspace._context import list_agent_mcps, list_agent_skills, reconnect_agent_mcp
+from ...workspace._context import list_agent_skills
 
 workspace_router = APIRouter(prefix="/workspace", tags=["workspace"])
 _DOWNLOAD_CHUNK_SIZE = 1024 * 1024
@@ -103,6 +111,64 @@ class MCPClientStatus(MCPClient):
     connection_error_detail: str | None = None
     is_healthy: bool = False
     tools: list[ToolInfo] = Field(default_factory=list)
+
+
+def _resolve_managed_mcp_assets(
+    asset_store: AgentAssetStore,
+    agent_record: AgentRecord,
+) -> list[AgentMCPAsset]:
+    """Resolve managed MCP asset dirs to absolute local paths."""
+    return [
+        asset.model_copy(update={"dir": asset_store.resolve_dir(asset.dir)})
+        for asset in agent_record.data.mcp_assets
+    ]
+
+
+def _build_fixed_mcp_catalog(
+    *,
+    workspace_manager: WorkspaceManagerBase,
+    agent_record: AgentRecord,
+    resolved_mcp_assets: list[AgentMCPAsset],
+) -> FixedMCPCatalog:
+    """Build the MCP catalog visible to one session."""
+    return FixedMCPCatalog.from_sources(
+        default_mcps=workspace_manager.get_default_mcps(),
+        agent_mcps=agent_record.data.mcps,
+        agent_mcp_assets=resolved_mcp_assets,
+    )
+
+
+async def _build_mcporter_status(
+    session_mcporter: SessionMcporter,
+    name: str,
+) -> MCPClientStatus:
+    """Probe one MCP through session-local mcporter state."""
+    client = await session_mcporter.resolve_client(name)
+    base = client.model_dump(mode="json")
+    try:
+        tools = await session_mcporter.use_mcp(name)
+    except McporterCommandError as exc:
+        detail = exc.stderr.strip() or exc.stdout.strip() or str(exc)
+        return MCPClientStatus(
+            **base,
+            connection_status="failed",
+            connection_error=str(exc),
+            connection_error_detail=detail,
+            is_healthy=False,
+            tools=[],
+        )
+
+    return MCPClientStatus(
+        **base,
+        connection_status="connected",
+        connection_error=None,
+        connection_error_detail=None,
+        is_healthy=True,
+        tools=[
+            ToolInfo(name=tool.name, description=tool.description or None)
+            for tool in tools
+        ],
+    )
 
 
 class WorkspaceFileEntry(BaseModel):
@@ -728,49 +794,31 @@ async def list_mcps(
     user_id: str = Depends(get_current_user_id),
     storage: StorageBase = Depends(get_storage),
     workspace_manager: WorkspaceManagerBase = Depends(get_workspace_manager),
+    asset_store: AgentAssetStore = Depends(get_agent_asset_store),
 ) -> list[MCPClientStatus]:
-    """Return all MCP clients with live tool list and health status."""
-    _, workspace = await _resolve_agent_workspace(
+    """Return session-scoped MCP status via mcporter."""
+    agent_record, workspace = await _resolve_agent_workspace(
         user_id,
         agent_id,
         session_id,
         storage,
         workspace_manager,
     )
-    clients = await list_agent_mcps(workspace)
-
-    results = [await _build_mcp_status(client) for client in clients]
-
-    return results
-
-
-async def _build_mcp_status(client: MCPClient) -> MCPClientStatus:
-    """Build one MCP status payload from runtime state."""
-    base = client.model_dump()
-    status = client.connection_status
-    error = client.connection_error
-    error_detail = client.connection_error_detail
-    tools: list[ToolInfo] = []
-    is_healthy = False
-
-    if status == "connected":
-        try:
-            mcp_tools = await client.list_tools()
-            tools = [ToolInfo(name=t.name, description=t.description) for t in mcp_tools]
-            is_healthy = True
-        except Exception as exc:
-            status = client.connection_status
-            error = client.connection_error or str(exc)
-            error_detail = client.connection_error_detail or error
-
-    return MCPClientStatus(
-        **base,
-        connection_status=status,
-        connection_error=error,
-        connection_error_detail=error_detail,
-        is_healthy=is_healthy,
-        tools=tools,
+    resolved_mcp_assets = _resolve_managed_mcp_assets(asset_store, agent_record)
+    catalog = _build_fixed_mcp_catalog(
+        workspace_manager=workspace_manager,
+        agent_record=agent_record,
+        resolved_mcp_assets=resolved_mcp_assets,
     )
+    session_mcporter = SessionMcporter(
+        workspace=workspace,
+        session_id=session_id,
+        catalog=catalog,
+    )
+    return [
+        await _build_mcporter_status(session_mcporter, entry.name)
+        for entry in catalog.list_entries()
+    ]
 
 
 @workspace_router.post("/mcp/{name}/reconnect")
@@ -781,23 +829,33 @@ async def reconnect_mcp(
     user_id: str = Depends(get_current_user_id),
     storage: StorageBase = Depends(get_storage),
     workspace_manager: WorkspaceManagerBase = Depends(get_workspace_manager),
+    asset_store: AgentAssetStore = Depends(get_agent_asset_store),
 ) -> MCPClientStatus:
-    """Reconnect one MCP in the current workspace and return its status."""
-    _, workspace = await _resolve_agent_workspace(
+    """Re-probe one MCP in the current session via mcporter."""
+    agent_record, workspace = await _resolve_agent_workspace(
         user_id,
         agent_id,
         session_id,
         storage,
         workspace_manager,
     )
-    try:
-        client = await reconnect_agent_mcp(workspace, name)
-    except ValueError as exc:
+    resolved_mcp_assets = _resolve_managed_mcp_assets(asset_store, agent_record)
+    catalog = _build_fixed_mcp_catalog(
+        workspace_manager=workspace_manager,
+        agent_record=agent_record,
+        resolved_mcp_assets=resolved_mcp_assets,
+    )
+    if catalog.get_entry(name) is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=str(exc),
-        ) from exc
-    return await _build_mcp_status(client)
+            detail=f"MCP {name!r} not found.",
+        )
+    session_mcporter = SessionMcporter(
+        workspace=workspace,
+        session_id=session_id,
+        catalog=catalog,
+    )
+    return await _build_mcporter_status(session_mcporter, name)
 
 
 # ---------------------------------------------------------------------------

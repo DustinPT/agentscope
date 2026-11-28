@@ -1,29 +1,5 @@
 # -*- coding: utf-8 -*-
-"""DockerWorkspace — sandboxed workspace backed by a Docker container.
-
-Architecture
-------------
-
-* Container lifecycle (build + run + stop) via **aiodocker**.
-* MCP servers run *inside* the container behind a FastAPI gateway
-  (see :mod:`agentscope.workspace._mcp_gateway`); the host talks to it
-  over HTTP via :class:`GatewayClient` / :class:`GatewayMCPClient`.
-* Optional bind-mounted host ``workdir`` makes the workspace
-  persistent — ``.mcp`` (registered MCPs), ``skills/``, ``sessions/``
-  and ``data/`` survive restarts. Without ``workdir`` the container
-  is ephemeral.
-* Image is content-hashed by Dockerfile + COPY payloads
-  (see :mod:`._make_dockerfile`); a cache hit skips the build.
-
-Persistence model mirrors :class:`agentscope.workspace.LocalWorkspace`:
-on each :meth:`initialize`, MCPs are restored from ``<workdir>/.mcp``
-if it exists.
-Every :meth:`add_mcp` / :meth:`remove_mcp` rewrites the file.
-
-The gateway bearer token is freshly generated on each ``initialize``
-and shipped into the container via the gateway config file — it is
-*not* persisted.
-"""
+"""DockerWorkspace — sandboxed workspace backed by a Docker container."""
 import asyncio
 import base64
 import hashlib
@@ -45,7 +21,6 @@ from typing import Any
 from pydantic import AnyUrl
 
 from ..._logging import logger
-from ...mcp import MCPClient
 from ...message import (
     Base64Source,
     DataBlock,
@@ -56,9 +31,6 @@ from ...message import (
 )
 from ...tool import ToolBase
 from .._base import WorkspaceBase
-from .._gateway_client import (
-    GatewayClient,
-)
 from .._skill_index import SkillIndexMixin
 from .._utils import DEFAULT_WORKSPACE_INSTRUCTIONS
 from ._docker_backend import DockerBackend
@@ -68,11 +40,7 @@ from ._make_dockerfile import (
     CONTAINER_WORKDIR,
     DEFAULT_BASE_IMAGE,
     DEFAULT_GATEWAY_PORT,
-    GATEWAY_CONFIG,
     GATEWAY_HOME,
-    GATEWAY_LOG,
-    GATEWAY_SCRIPT,
-    GATEWAY_VENV,
     prepare_build_context,
 )
 
@@ -119,7 +87,7 @@ class DockerWorkspace(SkillIndexMixin, WorkspaceBase):
         workspace_id: str | None = None,
         base_image: str = DEFAULT_BASE_IMAGE,
         host_workdir: str | None = None,
-        node_version: str | None = None,
+        node_version: str | None = "24",
         extra_pip: list[str] | None = None,
         gateway_port: int = DEFAULT_GATEWAY_PORT,
         env: dict[str, str] | None = None,
@@ -156,12 +124,11 @@ class DockerWorkspace(SkillIndexMixin, WorkspaceBase):
                 Major Node.js version to bake into the image (e.g.
                 ``"20"``). ``None`` skips Node entirely.
             extra_pip (`list[str] | None`, optional):
-                Extra Python packages to install into the gateway
-                venv at image-build time.
+                Extra Python packages to install into the container's
+                workspace venv at image-build time.
             gateway_port (`int`, defaults to `DEFAULT_GATEWAY_PORT`):
-                TCP port the gateway listens on inside the
-                container; always exposed to a randomly assigned
-                host port.
+                Legacy field kept for config compatibility. Docker
+                workspaces no longer expose an MCP gateway port.
             env (`dict[str, str] | None`, optional):
                 Environment variables to set inside the container.
             instructions (`str`, defaults to `_DEFAULT_INSTRUCTIONS`):
@@ -196,37 +163,25 @@ class DockerWorkspace(SkillIndexMixin, WorkspaceBase):
         # ── runtime state ───────────────────────────────────────
         self._client: Any = None  # aiodocker.Docker
         self._container: Any = None
-        self._port_mapping: dict[int, int] = {}
         self._image_tag: str = ""
-        self._gateway: GatewayClient | None = None
-        self._gateway_token: str = ""
-        self._loaded_agent_namespaces: set[str] = set()
         self._mcp_lock = asyncio.Lock()
         self._skill_lock = asyncio.Lock()
 
     # ── lifecycle ───────────────────────────────────────────────
 
     async def initialize(self) -> None:
-        """Build / reuse the image, start the container, launch the gateway.
+        """Build / reuse the image, start the container, and expose the backend.
 
         Steps:
 
         1. Build the workspace image (or reuse a tag-cache hit).
-        2. Mint a fresh gateway bearer token (not persisted).
-        3. Start the container with the gateway port mapped to a host
-           port and ``workdir`` (if any) bind-mounted.
-        4. Drop ``gateway.config.json`` into the container, launch the
-           gateway via ``python -m agentscope.workspace._mcp_gateway``,
-           and wait for ``/health`` to return 200.
-        5. Agent-scoped MCPs / skills are restored lazily per
-           namespace when views bind to this runtime.
+        2. Start the container with ``workdir`` (if any) bind-mounted.
 
         Idempotent — calling on an already-alive workspace is a no-op.
 
         Raises:
-            RuntimeError: If the image build fails, the gateway port
-                fails to bind, or the gateway does not become healthy
-                within 30 seconds.
+            RuntimeError: If the image build fails or the container
+                fails to start.
         """
         if self.is_alive:
             return
@@ -237,48 +192,17 @@ class DockerWorkspace(SkillIndexMixin, WorkspaceBase):
 
         await self._build_or_reuse_image()
 
-        self._gateway_token = uuid.uuid4().hex
-
         await self._create_and_start_container()
         self._backend = DockerBackend(self._container, CONTAINER_WORKDIR)
-
-        await self._write_gateway_config()
-        await self._start_gateway_process()
-
-        host_port = self._port_mapping[self.gateway_port]
-        self._gateway = GatewayClient(
-            base_url=f"http://127.0.0.1:{host_port}",
-            token=self._gateway_token,
-            timeout=30.0,
-        )
-        await self._wait_for_gateway()
-
-        self._loaded_agent_namespaces = set()
 
         self.is_alive = True
 
     async def reset(self) -> None:
         """Return the workspace to an empty state.
 
-        Deregisters every agent-scoped MCP from the gateway and wipes
-        ``agents/``, ``sessions/``, ``data/``, and ``projects/``.
+        Wipes ``agents/``, ``sessions/``, ``data/``, and ``projects/``.
         """
         async with self._mcp_lock, self._skill_lock:
-            if self._gateway is not None:
-                for namespace in list(self._loaded_agent_namespaces):
-                    for gw_client in await self._gateway.list_mcps(
-                        namespace=namespace,
-                    ):
-                        try:
-                            await gw_client.close()
-                        except Exception as e:
-                            logger.warning(
-                                "MCP %r close failed during reset: %s",
-                                gw_client.name,
-                                e,
-                            )
-            self._loaded_agent_namespaces = set()
-
             paths = [
                 CONTAINER_SESSIONS_DIR,
                 CONTAINER_DATA_DIR,
@@ -294,18 +218,10 @@ class DockerWorkspace(SkillIndexMixin, WorkspaceBase):
 
         The cached image and the host ``workdir`` are intentionally
         left behind — a subsequent :meth:`initialize` reuses both.
-        Errors during gateway/container teardown are swallowed so
+        Errors during teardown are swallowed so
         that ``close`` is always safe to call (e.g. from
         ``__aexit__``).
         """
-        if self._gateway is not None:
-            try:
-                await self._gateway.aclose()
-            except Exception:
-                pass
-            self._gateway = None
-        self._loaded_agent_namespaces = set()
-
         if self._container is not None:
             # Linux native docker preserves container-side ownership on
             # bind-mounted host paths verbatim — files written by the
@@ -355,6 +271,11 @@ class DockerWorkspace(SkillIndexMixin, WorkspaceBase):
         """
         return self.instructions
 
+    @property
+    def _glob_helper_path(self) -> str | None:
+        """Path of the standalone glob helper inside the container."""
+        return f"{GATEWAY_HOME}/_glob_helper.py"
+
     def _default_agent_id(self) -> str:
         """Fallback namespace for direct workspace usage."""
         return self.workspace_id
@@ -377,13 +298,6 @@ class DockerWorkspace(SkillIndexMixin, WorkspaceBase):
             return None
         return os.path.join(self.host_workdir, "agents", agent_id)
 
-    def _host_agent_mcp_file(self, agent_id: str) -> str | None:
-        """Return the host-side ``.mcp`` file for one agent."""
-        root = self._host_agent_resource_root(agent_id)
-        if root is None:
-            return None
-        return os.path.join(root, ".mcp")
-
     def _host_agent_mcps_dir(self, agent_id: str) -> str | None:
         """Return the host-side MCP asset directory for one agent."""
         root = self._host_agent_resource_root(agent_id)
@@ -403,185 +317,11 @@ class DockerWorkspace(SkillIndexMixin, WorkspaceBase):
             os.makedirs(os.path.join(root, "skills"), exist_ok=True)
             os.makedirs(os.path.join(root, "mcps"), exist_ok=True)
 
-    async def _ensure_agent_namespace_loaded(self, agent_id: str) -> None:
-        """Restore one agent's persisted MCPs into the gateway once."""
-        if agent_id in self._loaded_agent_namespaces:
-            return
-        await self._ensure_agent_dirs(agent_id)
-        specs: list[dict[str, Any]] = []
-        host_mcp = self._host_agent_mcp_file(agent_id)
-        if host_mcp is not None and os.path.isfile(host_mcp):
-            try:
-                with open(host_mcp, encoding="utf-8") as f:
-                    specs = json.load(f)
-            except Exception as e:
-                logger.warning(
-                    "DockerWorkspace: failed to read %s: %s",
-                    host_mcp,
-                    e,
-                )
-        assert self._gateway is not None
-        for spec in specs:
-            client = self._gateway.make_client(spec, namespace=agent_id)
-            await client.connect()
-            if client.connection_status != "connected":
-                logger.warning(
-                    "DockerWorkspace: restored agent MCP %r in %s state: %s",
-                    spec.get("name", "?"),
-                    client.connection_status,
-                    client.connection_error,
-                )
-        if not specs:
-            await self._save_agent_mcp_file(agent_id)
-        self._loaded_agent_namespaces.add(agent_id)
-
-    async def _save_agent_mcp_file(self, agent_id: str) -> None:
-        """Persist one agent's registered MCP specs to its own ``.mcp``."""
-        host_mcp = self._host_agent_mcp_file(agent_id)
-        if host_mcp is None:
-            return
-        assert self._gateway is not None
-        try:
-            os.makedirs(os.path.dirname(host_mcp), exist_ok=True)
-            mcps = await self._gateway.list_mcps(namespace=agent_id)
-            with open(host_mcp, "w", encoding="utf-8") as f:
-                json.dump(
-                    [m.model_dump(mode="json") for m in mcps],
-                    f,
-                    indent=2,
-                    ensure_ascii=False,
-                )
-        except Exception as e:
-            logger.warning(
-                "DockerWorkspace: failed to save %s: %s",
-                host_mcp,
-                e,
-            )
-
     # ── tool / MCP / skill discovery ────────────────────────────
 
     async def list_tools(self) -> list[ToolBase]:
         """Built-in tools exposed by the workspace itself."""
         return await super().list_tools()
-
-    async def list_mcps(self) -> list[MCPClient]:
-        """Return MCPs for the direct-use default agent namespace."""
-        return await self._list_agent_mcps(self._default_agent_id())
-
-    async def _list_agent_mcps(
-        self,
-        agent_id: str,
-    ) -> list[MCPClient]:
-        """Return one gateway-backed MCP client per agent namespace."""
-        await self._ensure_agent_namespace_loaded(agent_id)
-        assert self._gateway is not None
-        return await self._gateway.list_mcps(namespace=agent_id)
-
-    # ── dynamic MCP management ──────────────────────────────────
-
-    async def add_mcp(self, mcp_client: MCPClient) -> None:
-        """Add an MCP to the direct-use default agent namespace."""
-        await self._add_agent_mcp(self._default_agent_id(), mcp_client)
-
-    async def _add_agent_mcp(
-        self,
-        agent_id: str,
-        mcp_client: MCPClient,
-    ) -> None:
-        """Register a new MCP server on the in-container gateway.
-
-        Serialises the supplied client, registers it on the gateway
-        (which spawns the upstream MCP session inside the container),
-        and adds the corresponding :class:`GatewayMCPClient` handle to
-        :meth:`list_mcps`. The change is persisted to ``.mcp`` when
-        ``workdir`` is set.
-
-        Args:
-            mcp_client: An :class:`MCPClient` describing the upstream
-                server (stdio / HTTP / SSE config).  Its
-                ``model_dump()`` is what the gateway consumes, so any
-                ``MCPClient`` subclass is accepted.
-
-        Raises:
-            ValueError: If an MCP with the same name is already
-                registered in this workspace.
-            RuntimeError: If the gateway rejects the registration
-                (e.g. upstream command not found inside the
-                container).
-        """
-        async with self._mcp_lock:
-            await self._ensure_agent_namespace_loaded(agent_id)
-            current = await self._list_agent_mcps(agent_id)
-            if any(client.name == mcp_client.name for client in current):
-                raise ValueError(
-                    f"MCP {mcp_client.name!r} already exists in workspace.",
-                )
-            spec = mcp_client.model_dump(mode="json")
-            assert self._gateway is not None
-            gw_client = self._gateway.make_client(spec, namespace=agent_id)
-            await gw_client.connect()
-            if gw_client.connection_status != "connected":
-                logger.warning(
-                    "DockerWorkspace: added MCP %r in %s state: %s",
-                    gw_client.name,
-                    gw_client.connection_status,
-                    gw_client.connection_error,
-                )
-            await self._save_agent_mcp_file(agent_id)
-
-    async def remove_mcp(self, name: str) -> None:
-        """Remove an MCP from the direct-use default agent namespace."""
-        await self._remove_agent_mcp(self._default_agent_id(), name)
-
-    async def reconnect_mcp(self, name: str) -> MCPClient:
-        """Reconnect an MCP in the direct-use default agent namespace."""
-        return await self._reconnect_agent_mcp(self._default_agent_id(), name)
-
-    async def _remove_agent_mcp(
-        self,
-        agent_id: str,
-        name: str,
-    ) -> None:
-        """Unregister an MCP server by name.
-
-        Tells the gateway to close the upstream session and drops the
-        :class:`GatewayMCPClient` handle from :meth:`list_mcps`. The
-        change is persisted to ``.mcp`` when ``workdir`` is set.
-
-        Args:
-            name: The ``name`` field of the registered MCP. If no
-                MCP by that name exists, a warning is logged and the
-                call is a no-op (matching the silent behaviour of the
-                local workspace).
-        """
-        async with self._mcp_lock:
-            await self._ensure_agent_namespace_loaded(agent_id)
-            current = await self._list_agent_mcps(agent_id)
-            gw_client = next((client for client in current if client.name == name), None)
-            if gw_client is None:
-                logger.warning("MCP %r not found in workspace", name)
-                return
-            try:
-                await gw_client.close()
-            except Exception as e:
-                logger.warning("MCP %r close failed: %s", name, e)
-            await self._save_agent_mcp_file(agent_id)
-
-    async def _reconnect_agent_mcp(
-        self,
-        agent_id: str,
-        name: str,
-    ) -> MCPClient:
-        """Reconnect one gateway-backed MCP by name."""
-        async with self._mcp_lock:
-            await self._ensure_agent_namespace_loaded(agent_id)
-            current = await self._list_agent_mcps(agent_id)
-            gw_client = next((client for client in current if client.name == name), None)
-            if gw_client is None:
-                raise ValueError(f"MCP {name!r} not found in workspace.")
-            await gw_client.reconnect()
-            await self._save_agent_mcp_file(agent_id)
-            return gw_client
 
     # ── dynamic skill management ────────────────────────────────
 
@@ -909,19 +649,9 @@ class DockerWorkspace(SkillIndexMixin, WorkspaceBase):
         Wires up:
 
         * ``Cmd: ["sleep", "infinity"]`` so the container stays up
-          even when the gateway is restarted.
-        * ``ExposedPorts`` / ``PortBindings`` for ``gateway_port``
-          (random host port, ``127.0.0.1`` only).
+          for backend exec calls.
         * Optional bind mount ``host workdir → /workspace``.
         * ``agentscope.workspace.id`` label for later discovery.
-
-        Resolves the assigned host port into ``self._port_mapping``
-        and pre-creates the in-container persistence directories
-        (``data/`` / ``skills/`` / ``sessions/``).
-
-        Raises:
-            RuntimeError: If the gateway port did not bind to any
-                host port (typically a docker daemon issue).
         """
         config: dict[str, Any] = {
             "Image": self._image_tag,
@@ -931,18 +661,11 @@ class DockerWorkspace(SkillIndexMixin, WorkspaceBase):
                 "agentscope.workspace": "true",
                 "agentscope.workspace.id": self.workspace_id,
             },
-            "ExposedPorts": {f"{self.gateway_port}/tcp": {}},
         }
         if self.env:
             config["Env"] = [f"{k}={v}" for k, v in self.env.items()]
 
-        host_config: dict[str, Any] = {
-            "PortBindings": {
-                f"{self.gateway_port}/tcp": [
-                    {"HostIp": "127.0.0.1", "HostPort": ""},
-                ],
-            },
-        }
+        host_config: dict[str, Any] = {}
         if self.host_workdir is not None:
             os.makedirs(self.host_workdir, exist_ok=True)
             host_config["Binds"] = [
@@ -956,16 +679,6 @@ class DockerWorkspace(SkillIndexMixin, WorkspaceBase):
         )
         await self._container.start()
 
-        info = await self._container.show()
-        ports_info = info.get("NetworkSettings", {}).get("Ports") or {}
-        bindings = ports_info.get(f"{self.gateway_port}/tcp", []) or []
-        if not bindings:
-            raise RuntimeError(
-                f"gateway port {self.gateway_port} did not bind to a "
-                "host port",
-            )
-        self._port_mapping[self.gateway_port] = int(bindings[0]["HostPort"])
-
         # Ensure the in-container shared dirs exist (also makes a newly
         # bind-mounted host workdir agentscope-shaped on first use).
         await self._exec(
@@ -973,90 +686,6 @@ class DockerWorkspace(SkillIndexMixin, WorkspaceBase):
             f"{shlex.quote(CONTAINER_DATA_DIR)} "
             f"{shlex.quote(CONTAINER_AGENTS_DIR)} "
             f"{shlex.quote(CONTAINER_SESSIONS_DIR)}",
-        )
-
-    async def _restore_or_seed_mcps(self) -> list[MCPClient]:
-        """Legacy helper kept for compatibility; shared runtime starts empty."""
-        return []
-
-    async def _save_mcp_file(self) -> None:
-        """Persist MCPs for the direct-use default namespace."""
-        await self._save_agent_mcp_file(self._default_agent_id())
-
-    async def _write_gateway_config(self) -> None:
-        """Drop the gateway's ``--config`` JSON into the container.
-
-        The file at :data:`GATEWAY_CONFIG` carries the freshly minted
-        bearer token plus the MCP server specs the gateway should
-        bring up at start.  This is the *only* path the bearer token
-        crosses — it never lands on host disk.
-        """
-        cfg = {
-            "token": self._gateway_token,
-            "servers": [],
-        }
-        await self._exec(f"mkdir -p {shlex.quote(GATEWAY_HOME)}")
-        await self._write(
-            GATEWAY_CONFIG,
-            json.dumps(cfg, indent=2, ensure_ascii=False).encode("utf-8"),
-        )
-
-    async def _start_gateway_process(self) -> None:
-        """Launch the gateway inside the container as a detached process.
-
-        Runs ``nohup python <GATEWAY_SCRIPT> --config <GATEWAY_CONFIG>
-        --port <gateway_port>`` from the baked-in venv. The script is
-        invoked by path (not via ``python -m``) so Python does not
-        auto-import ``agentscope.workspace.__init__`` and the heavy
-        module graph it pulls in. stdout/stderr are redirected to
-        :data:`GATEWAY_LOG` so :meth:`_wait_for_gateway` can dump the
-        tail when startup fails.
-
-        We do not block on this exec call; readiness is detected via
-        the ``/health`` poll instead.
-        """
-        cmd = (
-            f"nohup {shlex.quote(GATEWAY_VENV + '/bin/python')} -u "
-            f"{shlex.quote(GATEWAY_SCRIPT)} "
-            f"--config {shlex.quote(GATEWAY_CONFIG)} "
-            f"--port {self.gateway_port} "
-            f"> {shlex.quote(GATEWAY_LOG)} 2>&1 &"
-        )
-        # Detach: we don't await stream completion, just kick it off.
-        await self._exec(cmd)
-
-    async def _wait_for_gateway(self, timeout: float = 30.0) -> None:
-        """Block until the gateway answers ``/health`` with 200.
-
-        Uses an exponentially-backed-off poll capped at 1 s.  When
-        the deadline expires, attempts to read the gateway log and
-        surfaces the tail in the raised error so callers can see the
-        actual startup failure.
-
-        Args:
-            timeout: Maximum seconds to wait for readiness.
-
-        Raises:
-            RuntimeError: If the gateway does not become healthy
-                before the deadline.
-        """
-        assert self._gateway is not None
-        deadline = asyncio.get_event_loop().time() + timeout
-        delay = 0.1
-        while asyncio.get_event_loop().time() < deadline:
-            if await self._gateway.health():
-                return
-            await asyncio.sleep(delay)
-            delay = min(delay * 1.5, 1.0)
-        # Last-ditch: dump the gateway log to help debug startup failures.
-        try:
-            log = await self._read(GATEWAY_LOG)
-            tail = log[-2000:].decode(errors="replace")
-        except Exception:
-            tail = "<no gateway log available>"
-        raise RuntimeError(
-            f"gateway did not become healthy within {timeout}s. "
-            f"Tail of {GATEWAY_LOG}:\n{tail}",
         )
 
     async def _seed_skills(self) -> None:

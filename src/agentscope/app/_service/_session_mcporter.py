@@ -76,11 +76,47 @@ class SessionMcporter:
             ["mcporter", "--config", self.config_path, *args],
             cwd=self._workspace.workdir,
         )
+        stdout = result.stdout.decode("utf-8", errors="replace")
+        stderr = result.stderr.decode("utf-8", errors="replace")
+        if self._should_retry_with_npx(result.exit_code, stdout, stderr):
+            npx_command = await self._resolve_npx_command()
+            result = await backend.exec_shell(
+                [*npx_command, "--config", self.config_path, *args],
+                cwd=self._workspace.workdir,
+            )
         return (
             result.exit_code,
             result.stdout.decode("utf-8", errors="replace"),
             result.stderr.decode("utf-8", errors="replace"),
         )
+
+    @staticmethod
+    def _should_retry_with_npx(
+        exit_code: int,
+        stdout: str,
+        stderr: str,
+    ) -> bool:
+        """Return whether the workspace likely lacks a direct mcporter binary."""
+        if exit_code not in {-1, 127}:
+            return False
+        combined = f"{stdout}\n{stderr}".lower()
+        return any(
+            marker in combined
+            for marker in (
+                "mcporter: not found",
+                "command not found",
+                "no such file or directory",
+                "executable file not found",
+            )
+        )
+
+    async def _resolve_npx_command(self) -> list[str]:
+        """Resolve a usable npx-based mcporter command prefix."""
+        backend = self._workspace.get_backend()
+        expanded = await backend.expanduser("~/.local/bin/npx")
+        if await backend.file_exists(expanded):
+            return [expanded, "--yes", "mcporter"]
+        return ["npx", "--yes", "mcporter"]
 
     @staticmethod
     def _raise_command_error(
@@ -164,6 +200,16 @@ class SessionMcporter:
             if config.get("cwd") is not None:
                 config["cwd"] = self._replace_vars(str(config["cwd"]), mapping)
         return MCPClient.model_validate(payload)
+
+    async def resolve_client(
+        self,
+        name: str,
+    ) -> MCPClient:
+        """Resolve one catalog entry to the normalized MCP client config."""
+        entry = self._catalog.get_entry(name)
+        if entry is None:
+            raise KeyError(name)
+        return await self._resolve_entry_client(entry)
 
     async def _resolve_stdio_token(
         self,

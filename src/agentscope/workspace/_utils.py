@@ -1,11 +1,10 @@
 # -*- coding: utf-8 -*-
 """Host-side helpers shared by Docker + E2B backends.
 
-Pure functions for detecting the local ``agentscope`` install (released
-vs dev), iterating the source tree with a stable ignore set, and
-reading the gateway script bundled with the package. No Docker / E2B
-SDK dependency lives here — both backends import the same helpers so
-their install logic stays byte-for-byte in sync.
+Pure functions for detecting the local ``agentscope`` install and
+reading bundled helper scripts. No Docker / E2B SDK dependency lives
+here — both backends import the same helpers so their bootstrap logic
+stays byte-for-byte in sync.
 
 All names in this module are package-private (leading underscore).
 External code should not import from here directly; the two backends
@@ -95,22 +94,7 @@ DEFAULT_DATA_DIR = "data"
 DEFAULT_SKILLS_DIR = "skills"
 DEFAULT_SESSIONS_DIR = "sessions"
 DEFAULT_MCP_FILE = ".mcp"
-DEFAULT_GATEWAY_VENV = ".venv"
-DEFAULT_GATEWAY_LOG = "gateway.log"
-DEFAULT_GATEWAY_SCRIPT = "_mcp_gateway_app.py"
 DEFAULT_GLOB_HELPER_SCRIPT = "_glob_helper.py"
-
-#: Minimum Python packages the gateway script needs at runtime.
-#: Both Docker (image build) and E2B (sandbox bootstrap) install this
-#: same tuple into the gateway venv before adding ``agentscope`` itself.
-_GATEWAY_BASE_REQUIREMENTS: tuple[str, ...] = (
-    "mcp<2.0.0",
-    "uvicorn",
-    "fastapi",
-    "httpx",
-    "requests",
-    "json_repair",
-)
 
 #: Basename set excluded when packaging the agentscope source tree
 #: into a build / bootstrap context (dev-mode only — released installs
@@ -225,25 +209,6 @@ def _agentscope_source_root() -> Path:
             return parent
     raise RuntimeError(
         f"cannot locate agentscope project root from {pkg}",
-    )
-
-
-# ── gateway script ─────────────────────────────────────────────────
-
-
-def _read_gateway_script_bytes() -> bytes:
-    """Read the standalone gateway script as bytes via ``importlib.resources``.
-
-    The script ships at
-    ``agentscope/workspace/_mcp_gateway/_mcp_gateway_app.py``. Both
-    backends copy it to a fixed in-container / in-sandbox path so the
-    launch command can invoke it directly, avoiding ``python -m`` and
-    the heavy ``agentscope.workspace.__init__`` import graph.
-    """
-    return (
-        _res.files("agentscope.workspace._mcp_gateway")
-        .joinpath("_mcp_gateway_app.py")
-        .read_bytes()
     )
 
 

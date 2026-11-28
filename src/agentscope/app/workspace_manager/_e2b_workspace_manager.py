@@ -89,7 +89,8 @@ class E2BWorkspaceManager(WorkspaceManagerBase):
                 Sandbox keep-alive timeout passed to
                 ``AsyncSandbox.create`` / ``AsyncSandbox.connect``.
             gateway_port (`int`, defaults to `DEFAULT_GATEWAY_PORT`):
-                TCP port the in-sandbox gateway listens on.
+                Legacy field kept for config compatibility. E2B
+                workspaces no longer expose an MCP gateway port.
             env (`dict[str, str] | None`, optional):
                 Environment variables baked into the sandbox at
                 create time.
@@ -99,8 +100,7 @@ class E2BWorkspaceManager(WorkspaceManagerBase):
                 ``agentscope.agent.id`` keys. Useful for downstream
                 E2B dashboard filtering.
             extra_pip (`list[str] | None`, optional):
-                Extra Python packages to install into the gateway
-                venv during bootstrap.
+                Reserved for compatibility with older configs.
             default_mcps (`list[MCPClient] | None`, optional):
                 MCP clients seeded into brand-new workspaces. Ignored
                 on subsequent reattachments — the sandbox's persisted

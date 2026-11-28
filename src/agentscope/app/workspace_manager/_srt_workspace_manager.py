@@ -213,7 +213,7 @@ async def _build_derived_srt_settings(
             venv_dir,
         )
     for path in runtime_module_search_paths(
-        "agentscope.workspace._srt._local_runtime_service",
+        "agentscope.workspace._srt._srt_backend",
     ):
         filesystem["allowRead"] = _append_unique_value(
             filesystem.get("allowRead"),

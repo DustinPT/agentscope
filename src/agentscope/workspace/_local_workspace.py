@@ -444,24 +444,12 @@ class LocalWorkspace(SkillIndexMixin, WorkspaceBase):
             Write(backend=backend),
         ]
 
-    async def list_mcps(self) -> list[MCPClient]:
-        """Return MCPs for the direct-use default agent namespace."""
-        return await self._list_agent_mcps(self._default_agent_id())
-
     async def _list_agent_mcps(
         self,
         agent_id: str,
     ) -> list[MCPClient]:
         """Return MCPs scoped to one agent namespace."""
         return await self._load_agent_mcps(agent_id)
-
-    async def _save_mcp_file(self) -> None:
-        """Persist MCPs for the direct-use default agent namespace."""
-        await self._save_agent_mcp_file(self._default_agent_id())
-
-    async def add_mcp(self, mcp_client: MCPClient) -> None:
-        """Add an MCP to the direct-use default agent namespace."""
-        await self._add_agent_mcp(self._default_agent_id(), mcp_client)
 
     async def _add_agent_mcp(
         self,
@@ -490,14 +478,6 @@ class LocalWorkspace(SkillIndexMixin, WorkspaceBase):
                     e,
                 )
             await self._save_agent_mcp_file(agent_id)
-
-    async def remove_mcp(self, name: str) -> None:
-        """Remove an MCP from the direct-use default agent namespace."""
-        await self._remove_agent_mcp(self._default_agent_id(), name)
-
-    async def reconnect_mcp(self, name: str) -> MCPClient:
-        """Reconnect an MCP in the direct-use default agent namespace."""
-        return await self._reconnect_agent_mcp(self._default_agent_id(), name)
 
     async def _remove_agent_mcp(
         self,

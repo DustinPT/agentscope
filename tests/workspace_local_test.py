@@ -21,7 +21,6 @@ from agentscope.state import AgentState
 from agentscope.tool import Toolkit, ToolBase, ToolChunk
 from agentscope.permission import PermissionDecision, PermissionBehavior
 from agentscope.workspace import LocalWorkspace
-from agentscope.mcp import MCPClient, StdioMCPConfig
 from agentscope.message import (
     Msg,
     UserMsg,
@@ -1174,13 +1173,7 @@ class TestLocalWorkspaceWithAgent(IsolatedAsyncioTestCase):
 
 
 class TestLocalWorkspaceMCPInit(IsolatedAsyncioTestCase):
-    """Test MCP loading error handling in LocalWorkspace.initialize().
-
-    Covers:
-    - Invalid entries in persisted .mcp are skipped (not crashing)
-    - Stateful MCP connection failures are skipped (not crashing)
-    - Valid MCPs still load despite invalid neighbours
-    """
+    """Test MCP loading error handling in LocalWorkspace's agent scope."""
 
     async def asyncSetUp(self) -> None:
         """Set up test fixtures."""
@@ -1192,7 +1185,7 @@ class TestLocalWorkspaceMCPInit(IsolatedAsyncioTestCase):
         self.temp_dir.cleanup()
 
     async def _write_mcp_file(self, entries: list[dict]) -> str:
-        """Write a list of MCP config dicts to ``<workdir>/.mcp``.
+        """Write raw MCP configs to the default agent-scoped ``.mcp`` file.
 
         Args:
             entries: List of raw MCP config dicts.
@@ -1200,7 +1193,14 @@ class TestLocalWorkspaceMCPInit(IsolatedAsyncioTestCase):
         Returns:
             The path to the written file.
         """
-        mcp_file = os.path.join(self.temp_dir.name, ".mcp")
+        workspace_id = "test-workspace"
+        mcp_file = os.path.join(
+            self.temp_dir.name,
+            "agents",
+            workspace_id,
+            ".mcp",
+        )
+        os.makedirs(os.path.dirname(mcp_file), exist_ok=True)
         async with aiofiles.open(mcp_file, "w", encoding="utf-8") as f:
             await f.write(json.dumps(entries, indent=2, ensure_ascii=False))
         return mcp_file
@@ -1249,34 +1249,13 @@ class TestLocalWorkspaceMCPInit(IsolatedAsyncioTestCase):
             ],
         )
 
-        ws = LocalWorkspace(workdir=self.temp_dir.name)
+        ws = LocalWorkspace(
+            workdir=self.temp_dir.name,
+            workspace_id="test-workspace",
+        )
         await ws.initialize()
 
-        mcps = await ws.list_mcps()
+        mcps = await ws._list_agent_mcps(ws.workspace_id)
         names = [m.name for m in mcps]
         self.assertIn("good_one", names)
         self.assertNotIn("bad_one", names)
-
-    # -----------------------------------------------------------------
-    #  default_mcps + connect failure
-    # -----------------------------------------------------------------
-
-    async def test_initialize_connect_failure_removes_mcp(self) -> (None):
-        """A stateful MCP whose connect() raises should not crash
-        initialize() and should be removed from the MCP list."""
-        ws = LocalWorkspace(
-            workdir=self.temp_dir.name,
-            default_mcps=[
-                MCPClient(
-                    name="will_fail_connect",
-                    is_stateful=True,
-                    mcp_config=StdioMCPConfig(
-                        command="nonexistent_command_xyz",
-                    ),
-                ),
-            ],
-        )
-        await ws.initialize()
-        self.assertTrue(ws.is_alive)
-        names = [m.name for m in await ws.list_mcps()]
-        self.assertNotIn("will_fail_connect", names)
