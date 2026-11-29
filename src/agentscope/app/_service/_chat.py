@@ -1742,6 +1742,8 @@ class ChatService:
         session_record,
     ) -> dict[str, Any]:
         """Assemble reusable runtime components for export helpers."""
+        runtime_session = session_record.model_copy(deep=True)
+        session_state = runtime_session.state
         resolved_mcp_assets, resolved_skills = self._resolve_managed_assets(
             agent_record,
         )
@@ -1776,7 +1778,6 @@ class ChatService:
             workdir=workspace.workdir,
         )
 
-        runtime_session = session_record.model_copy(deep=True)
         runtime_session.state = session_state
         channel = (
             await self._channel_clients.get(
