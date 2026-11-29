@@ -59,8 +59,8 @@ or arbitrary filesystem locations just because they are convenient.
 
 ### Scratch / Temporary Files
 - Put one-off experiments, intermediate data, and anything you would otherwise \
-drop in `/tmp` under a workspace-root `scratch/` directory (created on first \
-use), not inside project directories.
+drop in `/tmp` under the workspace-root `scratch/` directory, not inside \
+project directories.
 - Treat the workspace-root `scratch/` directory as disposable: assume nothing \
 in it is guaranteed to persist, and delete your own scratch files when you \
 are done with them.
@@ -88,9 +88,15 @@ uv venv && uv pip install ...
 - Never install packages into a shared or global environment — each project \
 must manage its own dependencies to avoid conflicts.</workspace>"""
 
-DEFAULT_DATA_DIR = "data"
 DEFAULT_SKILLS_DIR = "skills"
 DEFAULT_SESSIONS_DIR = "sessions"
+DEFAULT_PROJECTS_DIR = "projects"
+DEFAULT_SCRATCH_DIR = "scratch"
+DEFAULT_WORKSPACE_DIRS = (
+    DEFAULT_SESSIONS_DIR,
+    DEFAULT_PROJECTS_DIR,
+    DEFAULT_SCRATCH_DIR,
+)
 DEFAULT_MCP_FILE = ".mcp"
 DEFAULT_GLOB_HELPER_SCRIPT = "_glob_helper.py"
 

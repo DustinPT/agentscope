@@ -12,6 +12,7 @@ from abc import abstractmethod
 from typing import Self
 
 from ..tool import BackendBase, ToolBase
+from ._utils import DEFAULT_WORKSPACE_DIRS
 
 
 
@@ -41,6 +42,9 @@ class WorkspaceBase:
 
     _backend: BackendBase | None
     """Current execution backend for builtin tools."""
+
+    _workspace_dirs: tuple[str, ...] = DEFAULT_WORKSPACE_DIRS
+    """Workspace-owned shared directories maintained by all runtimes."""
 
     @property
     def _glob_helper_path(self) -> str | None:
@@ -93,6 +97,19 @@ class WorkspaceBase:
     @abstractmethod
     async def get_instructions(self) -> str:
         """Workspace-specific system prompt fragment."""
+
+    async def _ensure_workspace_dirs(self) -> None:
+        """Create the shared workspace root and standard subdirectories."""
+        backend = self.get_backend()
+        await backend.ensure_dir(self.workdir)
+        for subdir in self._workspace_dirs:
+            await backend.ensure_dir(backend.join_path(self.workdir, subdir))
+
+    async def _reset_workspace_dirs(self) -> None:
+        """Remove the standard workspace subdirectories."""
+        backend = self.get_backend()
+        for subdir in self._workspace_dirs:
+            await backend.delete_path(backend.join_path(self.workdir, subdir))
 
     # ── builtin-tool discovery ─────────────────────────────────────
 

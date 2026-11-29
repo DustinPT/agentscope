@@ -20,8 +20,6 @@ from ._bootstrap import (
     DEFAULT_TEMPLATE,
     DEFAULT_TIMEOUT,
     METADATA_WORKSPACE_ID_KEY,
-    SANDBOX_DATA_DIR,
-    SANDBOX_SESSIONS_DIR,
     SANDBOX_WORKDIR,
     bootstrap_commands,
     log_bootstrap_attempt,
@@ -171,22 +169,16 @@ class E2BWorkspace(WorkspaceBase):
             )
             await self._run_bootstrap()
 
+        await self._ensure_workspace_dirs()
         self.is_alive = True
 
     async def reset(self) -> None:
         """Return the workspace to an empty state.
 
-        Wipes ``sessions/``, ``data/``, and ``projects/``.
+        Wipes the shared workspace directories.
         """
         async with self._mcp_lock:
-            paths = [
-                SANDBOX_SESSIONS_DIR,
-                SANDBOX_DATA_DIR,
-                f"{SANDBOX_WORKDIR}/projects",
-            ]
-            await self._exec(
-                "rm -rf " + " ".join(shlex.quote(p) for p in paths),
-            )
+            await self._reset_workspace_dirs()
 
     async def close(self) -> None:
         """Pause the sandbox and release host-side resources.

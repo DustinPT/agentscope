@@ -18,8 +18,6 @@ from .._utils import DEFAULT_WORKSPACE_INSTRUCTIONS
 from ._docker_backend import DockerBackend
 from ._make_dockerfile import (
     AGENTSCOPE_HOME,
-    CONTAINER_DATA_DIR,
-    CONTAINER_SESSIONS_DIR,
     CONTAINER_WORKDIR,
     DEFAULT_BASE_IMAGE,
     prepare_build_context,
@@ -164,23 +162,17 @@ class DockerWorkspace(WorkspaceBase):
 
         await self._create_and_start_container()
         self._backend = DockerBackend(self._container, CONTAINER_WORKDIR)
+        await self._ensure_workspace_dirs()
 
         self.is_alive = True
 
     async def reset(self) -> None:
         """Return the workspace to an empty state.
 
-        Wipes ``sessions/``, ``data/``, and ``projects/``.
+        Wipes the shared workspace directories.
         """
         async with self._mcp_lock:
-            paths = [
-                CONTAINER_SESSIONS_DIR,
-                CONTAINER_DATA_DIR,
-                f"{CONTAINER_WORKDIR}/projects",
-            ]
-            await self._exec(
-                "rm -rf " + " ".join(shlex.quote(p) for p in paths),
-            )
+            await self._reset_workspace_dirs()
 
     async def close(self) -> None:
         """Stop and remove the container; release the aiodocker client.
@@ -369,14 +361,6 @@ class DockerWorkspace(WorkspaceBase):
             config=config,
         )
         await self._container.start()
-
-        # Ensure the in-container shared dirs exist (also makes a newly
-        # bind-mounted host workdir agentscope-shaped on first use).
-        await self._exec(
-            "mkdir -p "
-            f"{shlex.quote(CONTAINER_DATA_DIR)} "
-            f"{shlex.quote(CONTAINER_SESSIONS_DIR)}",
-        )
 
     # ── internals: container I/O ────────────────────────────────
 

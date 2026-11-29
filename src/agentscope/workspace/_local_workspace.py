@@ -1,9 +1,6 @@
 # -*- coding: utf-8 -*-
 """The local workspace class."""
 import os
-import shutil
-
-import aiofiles
 
 from ._base import WorkspaceBase
 from ._utils import DEFAULT_WORKSPACE_INSTRUCTIONS
@@ -29,6 +26,8 @@ class LocalWorkspace(WorkspaceBase):
     Layout::
 
         {workdir}/
+        ├── projects/     # task or project directories
+        ├── scratch/      # disposable temp files
         └── sessions/     # per-session runtime files
     """  # noqa: E501
 
@@ -68,15 +67,12 @@ class LocalWorkspace(WorkspaceBase):
     async def initialize(self) -> None:
         """Initialise the workspace.
 
-        Prepares only the shared filesystem root.
+        Prepare the standard workspace layout.
         """
         if self.is_alive:
             return
 
-        os.makedirs(self.workdir, exist_ok=True)
-        for subdir in ("sessions", "projects"):
-            os.makedirs(os.path.join(self.workdir, subdir), exist_ok=True)
-
+        await self._ensure_workspace_dirs()
         self.is_alive = True
 
     async def get_instructions(self) -> str:
@@ -90,12 +86,9 @@ class LocalWorkspace(WorkspaceBase):
     async def reset(self) -> None:
         """Return the workspace to an empty state.
 
-        Deletes ``sessions/`` and ``projects/``.
+        Deletes the standard shared workspace directories.
         """
-        for sub in ("sessions", "projects"):
-            path = os.path.join(self.workdir, sub)
-            if await aiofiles.ospath.isdir(path):
-                shutil.rmtree(path)
+        await self._reset_workspace_dirs()
 
     async def list_tools(self) -> list[ToolBase]:
         """Return builtin tools, using PowerShell as the shell on Windows."""

@@ -753,7 +753,7 @@ class SSHBackend(BackendBase):
         self.ssh_options = list(ssh_options or [])
 
     async def initialize(self) -> None:
-        """Validate SSH executables and ensure the remote workspace layout."""
+        """Validate SSH prerequisites and mark the backend ready."""
         self._mark_initializing()
         try:
             if not self.remote_root:
@@ -769,23 +769,6 @@ class SSHBackend(BackendBase):
                 raise FileNotFoundError(
                     "SCP executable 'scp' not found in PATH.",
                 )
-
-            for path in (
-                self.remote_root,
-                self.join_path(self.remote_root, "sessions"),
-                self.join_path(self.remote_root, "projects"),
-            ):
-                command = self._ssh_exec_command(["mkdir", "-p", path])
-                result = await self._run_local_command(command)
-                if not result.ok():
-                    stderr = result.stderr.decode("utf-8", errors="replace").strip()
-                    stdout = result.stdout.decode("utf-8", errors="replace").strip()
-                    raise OSError(
-                        "Failed to create remote SSH workspace directory "
-                        f"{path!r} on target {self.ssh_target!r}. "
-                        f"command={command!r}. "
-                        f"stderr={stderr!r}. stdout={stdout!r}.",
-                    )
         except Exception as exc:
             self._mark_failed(exc)
             raise

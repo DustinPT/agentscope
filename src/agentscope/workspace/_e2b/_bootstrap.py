@@ -12,8 +12,6 @@ DEFAULT_WORKSPACE_PORT = 5600
 SANDBOX_USER_HOME = "/home/user"
 
 SANDBOX_WORKDIR = f"{SANDBOX_USER_HOME}/workspace"
-SANDBOX_DATA_DIR = f"{SANDBOX_WORKDIR}/data"
-SANDBOX_SESSIONS_DIR = f"{SANDBOX_WORKDIR}/sessions"
 
 AGENTSCOPE_HOME = f"{SANDBOX_USER_HOME}/.agentscope"
 
@@ -26,8 +24,7 @@ METADATA_WORKSPACE_ID_KEY = "agentscope.workspace.id"
 def bootstrap_commands() -> list[str]:
     """Return the shell commands to provision a fresh E2B sandbox."""
     return [
-        f"mkdir -p {SANDBOX_DATA_DIR} "
-        f"{SANDBOX_SESSIONS_DIR} {AGENTSCOPE_HOME} {SANDBOX_USER_HOME}/.local/bin",
+        f"mkdir -p {AGENTSCOPE_HOME} {SANDBOX_USER_HOME}/.local/bin",
         "if ! command -v node >/dev/null 2>&1; then "
         "NODE_DIST=$(curl -fsSL https://nodejs.org/dist/latest-v24.x/SHASUMS256.txt "
         "| awk '/linux-x64.tar.xz$/ {print $2; exit}') && "

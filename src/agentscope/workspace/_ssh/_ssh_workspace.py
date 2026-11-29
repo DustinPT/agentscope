@@ -56,12 +56,13 @@ class SSHWorkspace(LocalWorkspace):
         )
 
     async def initialize(self) -> None:
-        """Initialize the SSH-backed builtin-tool backend."""
+        """Initialize the SSH-backed runtime and workspace layout."""
         if self.is_alive:
             return
 
         backend = self.get_backend()
         await backend.initialize()
+        await self._ensure_workspace_dirs()
         await backend.write_file(
             self._glob_helper_path,
             _read_glob_helper_bytes(),
@@ -70,9 +71,7 @@ class SSHWorkspace(LocalWorkspace):
 
     async def reset(self) -> None:
         """Delete persisted workspace state on the remote host."""
-        backend = self.get_backend()
-        for subdir in ("sessions", "projects"):
-            await backend.delete_path(backend.join_path(self.workdir, subdir))
+        await self._reset_workspace_dirs()
 
     async def close(self) -> None:
         """Release backend resources."""
