@@ -7,6 +7,7 @@ import asyncio
 import base64
 import json
 import os
+import shutil
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -95,25 +96,59 @@ class SRTBackend(BackendBase):
         self,
         workdir: str,
         srt_settings_path: str,
-        node_executable: str,
-        sandbox_runtime_module_path: str,
+        srt_executable: str,
         bridge_path: str,
         timeout: float | None = 30.0,
     ) -> None:
+        super().__init__(ready=False)
         self._workdir = workdir
         self._workdir_realpath = os.path.realpath(workdir)
+        self._srt_settings_path = srt_settings_path
+        self._srt_executable = srt_executable
+        self._bridge_path = bridge_path
         self._timeout = timeout
         self._violations_by_tool_call: dict[str, list[dict[str, Any]]] = {}
         self._local_backend = LocalBackend()
-        self._executor = SandboxRuntimeExecutor(
-            node_executable=node_executable,
-            sandbox_runtime_module_path=sandbox_runtime_module_path,
-            bridge_path=bridge_path,
-            runtime_config=_load_runtime_config(srt_settings_path),
-        )
+        self._executor: SandboxRuntimeExecutor | None = None
+
+    async def initialize(self) -> None:
+        """Prepare the sandbox runtime executor and workspace directories."""
+        self._mark_initializing()
+        try:
+            os.makedirs(self._workdir, exist_ok=True)
+            for subdir in ("sessions", "data", "projects", "scratch"):
+                os.makedirs(os.path.join(self._workdir, subdir), exist_ok=True)
+
+            if not os.path.isfile(self._srt_settings_path):
+                raise FileNotFoundError(
+                    f"SRT settings file not found: {self._srt_settings_path}",
+                )
+            if not os.path.isfile(self._bridge_path):
+                raise FileNotFoundError(
+                    f"SRT sandbox bridge file not found: {self._bridge_path}",
+                )
+
+            node_executable = _resolve_node_executable()
+            srt_executable = _resolve_srt_executable(self._srt_executable)
+            sandbox_runtime_module_path = _resolve_sandbox_runtime_module_path(
+                srt_executable,
+            )
+            self._executor = SandboxRuntimeExecutor(
+                node_executable=node_executable,
+                sandbox_runtime_module_path=sandbox_runtime_module_path,
+                bridge_path=self._bridge_path,
+                runtime_config=_load_runtime_config(self._srt_settings_path),
+            )
+        except Exception as exc:
+            self._executor = None
+            self._mark_failed(exc)
+            raise
+        self._mark_ready()
 
     async def aclose(self) -> None:
         """Release backend resources."""
+        self._executor = None
+        self._mark_closed()
         return None
 
     def consume_tool_call_violations(self, tool_call_id: str) -> list[dict[str, Any]]:
@@ -132,9 +167,11 @@ class SRTBackend(BackendBase):
         )
 
     async def getcwd(self) -> str:
+        await self.wait_until_ready()
         return self._workdir
 
     async def expanduser(self, path: str) -> str:
+        await self.wait_until_ready()
         return os.path.expanduser(path)
 
     async def exec_shell(
@@ -145,6 +182,7 @@ class SRTBackend(BackendBase):
         timeout: float | None = None,
         env: dict[str, str] | None = None,
     ) -> ExecResult:
+        await self.wait_until_ready()
         handle = await self.start_shell(
             command,
             cwd=cwd,
@@ -163,6 +201,7 @@ class SRTBackend(BackendBase):
         cwd: str | None = None,
         env: dict[str, str] | None = None,
     ) -> ShellHandle:
+        await self.wait_until_ready()
         tool_call = get_current_tool_call()
         if env:
             command = [
@@ -170,6 +209,8 @@ class SRTBackend(BackendBase):
                 *[f"{key}={value}" for key, value in env.items()],
                 *command,
             ]
+        if self._executor is None:
+            raise RuntimeError("SRTBackend executor is not initialized.")
         stream = await self._executor.exec_command_stream(
             command=command,
             cwd=cwd or self._workdir,
@@ -179,30 +220,35 @@ class SRTBackend(BackendBase):
         return _SRTShellHandle(stream, self._record_violations)
 
     async def read_file(self, path: str) -> bytes:
+        await self.wait_until_ready()
         if self._should_use_local_file_backend(path):
             return await self._local_backend.read_file(path)
         result = await self._exec_file_operation("read-file", path)
         return result.stdout
 
     async def write_file(self, path: str, data: bytes) -> None:
+        await self.wait_until_ready()
         if self._should_use_local_file_backend(path):
             await self._local_backend.write_file(path, data)
             return
         await self._exec_file_operation("write-file", path, data=data)
 
     async def ensure_dir(self, path: str) -> None:
+        await self.wait_until_ready()
         if self._should_use_local_file_backend(path):
             await self._local_backend.ensure_dir(path)
             return
         await self._exec_file_operation("ensure-dir", path)
 
     async def file_exists(self, path: str) -> bool:
+        await self.wait_until_ready()
         if self._should_use_local_file_backend(path):
             return await self._local_backend.file_exists(path)
         result = await self._exec_file_operation("exists", path)
         return result.stdout.decode("utf-8").strip() == "1"
 
     async def is_dir(self, path: str) -> bool:
+        await self.wait_until_ready()
         if self._should_use_local_file_backend(path):
             return await self._local_backend.is_dir(path)
         result = await self._exec_file_operation("is-dir", path)
@@ -214,6 +260,7 @@ class SRTBackend(BackendBase):
         *,
         recursive: bool = False,
     ) -> list[str]:
+        await self.wait_until_ready()
         if self._should_use_local_file_backend(path):
             return await self._local_backend.list_dir(path, recursive=recursive)
         result = await self._exec_file_operation(
@@ -224,6 +271,7 @@ class SRTBackend(BackendBase):
         return list(json.loads(result.stdout.decode("utf-8")))
 
     async def scandir(self, path: str) -> list[DirEntry]:
+        await self.wait_until_ready()
         if self._should_use_local_file_backend(path):
             return await self._local_backend.scandir(path)
         result = await self._exec_file_operation("scandir", path)
@@ -235,6 +283,7 @@ class SRTBackend(BackendBase):
         *,
         sample_size: int = 4096,
     ) -> list[PreviewDirEntry]:
+        await self.wait_until_ready()
         if self._should_use_local_file_backend(path):
             return await self._local_scandir_with_samples(
                 path,
@@ -262,6 +311,7 @@ class SRTBackend(BackendBase):
         ]
 
     async def stat(self, path: str) -> DirEntry | None:
+        await self.wait_until_ready()
         if self._should_use_local_file_backend(path):
             return await self._local_backend.stat(path)
         result = await self._exec_file_operation("stat", path)
@@ -274,6 +324,7 @@ class SRTBackend(BackendBase):
         *,
         sample_size: int = 4096,
     ) -> PreviewFileStat:
+        await self.wait_until_ready()
         if self._should_use_local_file_backend(path):
             return await self._local_stat_with_sample(
                 path,
@@ -300,12 +351,14 @@ class SRTBackend(BackendBase):
         )
 
     async def stat_mtime(self, path: str) -> float | None:
+        await self.wait_until_ready()
         if self._should_use_local_file_backend(path):
             return await self._local_backend.stat_mtime(path)
         result = await self._exec_file_operation("stat-mtime", path)
         return json.loads(result.stdout.decode("utf-8"))["mtime"]
 
     async def delete_path(self, path: str) -> None:
+        await self.wait_until_ready()
         if self._should_use_local_file_backend(path):
             await self._local_backend.delete_path(path)
             return
@@ -316,6 +369,7 @@ class SRTBackend(BackendBase):
         path: str,
         chunk_size: int = 1024 * 1024,
     ):
+        await self.wait_until_ready()
         if self._should_use_local_file_backend(path):
             async for chunk in self._local_backend.read_stream(
                 path,
@@ -324,6 +378,8 @@ class SRTBackend(BackendBase):
                 yield chunk
             return
         tool_call = get_current_tool_call()
+        if self._executor is None:
+            raise RuntimeError("SRTBackend executor is not initialized.")
         stream = await self._executor.exec_file_read_stream(
             path=path,
             cwd=self._workdir,
@@ -353,6 +409,8 @@ class SRTBackend(BackendBase):
         data: bytes | None = None,
         sample_size: int | None = None,
     ) -> SandboxCommandResult:
+        if self._executor is None:
+            raise RuntimeError("SRTBackend executor is not initialized.")
         tool_call = get_current_tool_call()
         result = await self._executor.exec_file_operation(
             operation=operation,
@@ -438,6 +496,47 @@ class SRTBackend(BackendBase):
 def _load_runtime_config(path: str) -> dict[str, Any]:
     with open(path, encoding="utf-8") as file_obj:
         return json.load(file_obj)
+
+
+def _resolve_srt_executable(executable: str) -> str:
+    """Resolve an SRT executable path or raise a clear error."""
+    if os.path.isabs(executable):
+        if os.path.isfile(executable) and os.access(executable, os.X_OK):
+            return executable
+        raise FileNotFoundError(
+            f"SRT executable not found or not executable: {executable}",
+        )
+
+    resolved = shutil.which(executable)
+    if resolved:
+        return resolved
+    raise FileNotFoundError(
+        f"SRT executable {executable!r} not found in PATH. "
+        "Install @anthropic-ai/sandbox-runtime first.",
+    )
+
+
+def _resolve_node_executable() -> str:
+    """Resolve a Node.js executable path or raise a clear error."""
+    resolved = shutil.which("node")
+    if resolved:
+        return resolved
+    raise FileNotFoundError(
+        "Node.js executable 'node' not found in PATH. "
+        "Install Node.js to use SRT sandbox bridge execution.",
+    )
+
+
+def _resolve_sandbox_runtime_module_path(srt_executable: str) -> str:
+    """Resolve the sandbox-runtime dist/index.js path from the SRT CLI."""
+    cli_path = os.path.realpath(srt_executable)
+    package_root = os.path.dirname(os.path.dirname(cli_path))
+    module_path = os.path.join(package_root, "dist", "index.js")
+    if os.path.isfile(module_path):
+        return module_path
+    raise FileNotFoundError(
+        f"sandbox-runtime module not found next to SRT executable: {module_path}",
+    )
 
 
 async def _read_local_sample(path: str, sample_size: int) -> bytes:

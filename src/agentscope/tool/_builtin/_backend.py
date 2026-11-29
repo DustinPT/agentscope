@@ -8,6 +8,7 @@ import os
 import posixpath
 import shlex
 import signal
+import shutil
 import tempfile
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -80,6 +81,51 @@ class BackendBase(ABC):
     """Filesystem and subprocess interface for tools and workspace sync."""
 
     _path_module: ModuleType = posixpath
+
+    def __init__(self, *, ready: bool = True) -> None:
+        self._ready_event = asyncio.Event()
+        self._ready = ready
+        self._init_error: str | None = None
+        if ready:
+            self._ready_event.set()
+
+    async def initialize(self) -> None:
+        """Initialize backend runtime state before tool execution."""
+        self._mark_ready()
+
+    async def close(self) -> None:
+        """Release backend runtime state."""
+        self._mark_closed()
+
+    async def wait_until_ready(self) -> None:
+        """Block until backend initialization completes or fails."""
+        await self._ready_event.wait()
+        if self._ready:
+            return
+        raise RuntimeError(
+            self._init_error
+            or f"{type(self).__name__} is not ready for tool execution.",
+        )
+
+    def _mark_initializing(self) -> None:
+        self._ready = False
+        self._init_error = None
+        self._ready_event.clear()
+
+    def _mark_ready(self) -> None:
+        self._ready = True
+        self._init_error = None
+        self._ready_event.set()
+
+    def _mark_failed(self, exc: Exception) -> None:
+        self._ready = False
+        self._init_error = str(exc)
+        self._ready_event.set()
+
+    def _mark_closed(self) -> None:
+        self._ready = False
+        self._init_error = f"{type(self).__name__} is closed."
+        self._ready_event.set()
 
     def join_path(self, path: str, *paths: str) -> str:
         return self._path_module.join(path, *paths)
@@ -332,6 +378,9 @@ class LocalBackend(BackendBase):
     """Host-local backend implementation."""
 
     _path_module = os.path
+
+    def __init__(self) -> None:
+        super().__init__(ready=True)
 
     class _LocalShellHandle(ShellHandle):
         """Buffered subprocess handle for host-local shell execution."""
@@ -696,11 +745,55 @@ class SSHBackend(BackendBase):
         ssh_config_path: str | None = None,
         ssh_options: list[str] | None = None,
     ) -> None:
+        super().__init__(ready=False)
         self.ssh_target = ssh_target
-        self.remote_root = remote_root
+        self.remote_root = remote_root.strip()
         self.ssh_port = ssh_port
         self.ssh_config_path = ssh_config_path
         self.ssh_options = list(ssh_options or [])
+
+    async def initialize(self) -> None:
+        """Validate SSH executables and ensure the remote workspace layout."""
+        self._mark_initializing()
+        try:
+            if not self.remote_root:
+                raise ValueError(
+                    "SSH backend remote_root is empty. "
+                    "Check the workspace basedir configuration.",
+                )
+            if shutil.which("ssh") is None:
+                raise FileNotFoundError(
+                    "SSH executable 'ssh' not found in PATH.",
+                )
+            if shutil.which("scp") is None:
+                raise FileNotFoundError(
+                    "SCP executable 'scp' not found in PATH.",
+                )
+
+            for path in (
+                self.remote_root,
+                self.join_path(self.remote_root, "sessions"),
+                self.join_path(self.remote_root, "projects"),
+            ):
+                command = self._ssh_exec_command(["mkdir", "-p", path])
+                result = await self._run_local_command(command)
+                if not result.ok():
+                    stderr = result.stderr.decode("utf-8", errors="replace").strip()
+                    stdout = result.stdout.decode("utf-8", errors="replace").strip()
+                    raise OSError(
+                        "Failed to create remote SSH workspace directory "
+                        f"{path!r} on target {self.ssh_target!r}. "
+                        f"command={command!r}. "
+                        f"stderr={stderr!r}. stdout={stdout!r}.",
+                    )
+        except Exception as exc:
+            self._mark_failed(exc)
+            raise
+        self._mark_ready()
+
+    async def close(self) -> None:
+        """Mark the backend unavailable."""
+        self._mark_closed()
 
     def _ssh_base_command(self) -> list[str]:
         command = ["ssh"]
@@ -747,7 +840,8 @@ class SSHBackend(BackendBase):
         env: dict[str, str] | None = None,
     ) -> list[str]:
         script = self._build_remote_script(command, cwd=cwd, env=env)
-        return [*self._ssh_base_command(), "bash", "-lc", script]
+        remote_command = f"bash -lc {shlex.quote(script)}"
+        return [*self._ssh_base_command(), remote_command]
 
     async def _run_local_command(
         self,
@@ -805,6 +899,7 @@ class SSHBackend(BackendBase):
         timeout: float | None = None,
         env: dict[str, str] | None = None,
     ) -> ExecResult:
+        await self.wait_until_ready()
         return await self._run_local_command(
             self._ssh_exec_command(command, cwd=cwd, env=env),
             timeout=timeout,
@@ -817,6 +912,7 @@ class SSHBackend(BackendBase):
         cwd: str | None = None,
         env: dict[str, str] | None = None,
     ) -> ShellHandle:
+        await self.wait_until_ready()
         kwargs = _subprocess_creation_kwargs()
         if os.name != "nt":
             kwargs["start_new_session"] = True
@@ -844,6 +940,7 @@ class SSHBackend(BackendBase):
         )
 
     async def read_file(self, path: str) -> bytes:
+        await self.wait_until_ready()
         temp_fd, temp_path = tempfile.mkstemp(prefix="agentscope-ssh-read-")
         os.close(temp_fd)
         try:
@@ -868,6 +965,7 @@ class SSHBackend(BackendBase):
                 pass
 
     async def write_file(self, path: str, data: bytes) -> None:
+        await self.wait_until_ready()
         parent = self.dirname(path)
         if parent:
             await self.ensure_dir(parent)
@@ -896,6 +994,7 @@ class SSHBackend(BackendBase):
                 pass
 
     async def ensure_dir(self, path: str) -> None:
+        await self.wait_until_ready()
         result = await self.exec_shell(["mkdir", "-p", path])
         if not result.ok():
             raise OSError(
@@ -904,6 +1003,7 @@ class SSHBackend(BackendBase):
             )
 
     async def upload_directory(self, local_dir: str, dest_dir: str) -> None:
+        await self.wait_until_ready()
         if not os.path.isdir(local_dir):
             raise FileNotFoundError(f"local directory not found: {local_dir}")
         await self.ensure_dir(dest_dir)
@@ -926,6 +1026,7 @@ class SSHBackend(BackendBase):
         path: str,
         stream: AsyncIterator[bytes],
     ) -> None:
+        await self.wait_until_ready()
         temp_fd, temp_path = tempfile.mkstemp(prefix="agentscope-ssh-stream-write-")
         os.close(temp_fd)
         try:
@@ -945,6 +1046,7 @@ class SSHBackend(BackendBase):
         path: str,
         chunk_size: int = DEFAULT_READ_CHUNK_SIZE,
     ) -> AsyncIterator[bytes]:
+        await self.wait_until_ready()
         temp_fd, temp_path = tempfile.mkstemp(prefix="agentscope-ssh-stream-read-")
         os.close(temp_fd)
         try:

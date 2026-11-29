@@ -3,15 +3,25 @@
 
 from __future__ import annotations
 
-import shutil
-
 from ...tool import SSHBackend
 from .._local_workspace import LocalWorkspace
-from .._utils import DEFAULT_WORKSPACE_INSTRUCTIONS
+from .._utils import (
+    DEFAULT_GLOB_HELPER_SCRIPT,
+    DEFAULT_WORKSPACE_INSTRUCTIONS,
+    _read_glob_helper_bytes,
+)
 
 
 class SSHWorkspace(LocalWorkspace):
     """Workspace whose builtin tools run on a remote host over SSH."""
+
+    @property
+    def _glob_helper_path(self) -> str | None:
+        """Path of the standalone glob helper on the remote host."""
+        return self.get_backend().join_path(
+            self.workdir,
+            DEFAULT_GLOB_HELPER_SCRIPT,
+        )
 
     def __init__(
         self,
@@ -37,29 +47,25 @@ class SSHWorkspace(LocalWorkspace):
         self._ssh_port = ssh_port
         self._ssh_config_path = ssh_config_path
         self._ssh_options = list(ssh_options or [])
-        self._backend = None
-
-    async def initialize(self) -> None:
-        """Initialize the SSH-backed builtin-tool backend."""
-        if self.is_alive:
-            return
-
-        if shutil.which("ssh") is None:
-            raise FileNotFoundError("SSH executable 'ssh' not found in PATH.")
-        if shutil.which("scp") is None:
-            raise FileNotFoundError("SCP executable 'scp' not found in PATH.")
-
-        backend = SSHBackend(
+        self._backend = SSHBackend(
             ssh_target=self._ssh_target,
             remote_root=self.workdir,
             ssh_port=self._ssh_port,
             ssh_config_path=self._ssh_config_path,
             ssh_options=self._ssh_options,
         )
-        await backend.ensure_dir(self.workdir)
-        await backend.ensure_dir(backend.join_path(self.workdir, "sessions"))
-        await backend.ensure_dir(backend.join_path(self.workdir, "projects"))
-        self._backend = backend
+
+    async def initialize(self) -> None:
+        """Initialize the SSH-backed builtin-tool backend."""
+        if self.is_alive:
+            return
+
+        backend = self.get_backend()
+        await backend.initialize()
+        await backend.write_file(
+            self._glob_helper_path,
+            _read_glob_helper_bytes(),
+        )
         self.is_alive = True
 
     async def reset(self) -> None:
@@ -70,5 +76,5 @@ class SSHWorkspace(LocalWorkspace):
 
     async def close(self) -> None:
         """Release backend resources."""
-        self._backend = None
+        await self.get_backend().close()
         self.is_alive = False

@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 """Toolkit assembly for an (agent, session) pair."""
 from typing import Any, TYPE_CHECKING
-
 from .._manager import (
     BackgroundTaskManager,
     SchedulerManager,

@@ -37,12 +37,16 @@ class SRTWorkspace(LocalWorkspace):
         self.srt_settings_path = os.path.abspath(srt_settings_path)
         self.srt_executable = srt_executable
         self.startup_timeout = startup_timeout
-        self._backend = None
-        self._node_executable: str | None = None
-        self._sandbox_runtime_module_path: str | None = None
         self._bridge_path = os.path.join(
             os.path.dirname(__file__),
             "_sandbox_runtime_bridge.mjs",
+        )
+        self._backend = SRTBackend(
+            workdir=self.workdir,
+            srt_settings_path=self.srt_settings_path,
+            srt_executable=self.srt_executable,
+            bridge_path=self._bridge_path,
+            timeout=self.startup_timeout,
         )
 
     async def initialize(self) -> None:
@@ -50,32 +54,7 @@ class SRTWorkspace(LocalWorkspace):
         if self.is_alive:
             return
 
-        os.makedirs(self.workdir, exist_ok=True)
-        for subdir in ("sessions", "data", "projects", "scratch"):
-            os.makedirs(os.path.join(self.workdir, subdir), exist_ok=True)
-
-        if not os.path.isfile(self.srt_settings_path):
-            raise FileNotFoundError(
-                f"SRT settings file not found: {self.srt_settings_path}",
-            )
-        if not os.path.isfile(self._bridge_path):
-            raise FileNotFoundError(
-                f"SRT sandbox bridge file not found: {self._bridge_path}",
-            )
-
-        self._node_executable = _resolve_node_executable()
-        srt_executable = _resolve_srt_executable(self.srt_executable)
-        self._sandbox_runtime_module_path = _resolve_sandbox_runtime_module_path(
-            srt_executable,
-        )
-        self._backend = SRTBackend(
-            workdir=self.workdir,
-            srt_settings_path=self.srt_settings_path,
-            node_executable=self._node_executable,
-            sandbox_runtime_module_path=self._sandbox_runtime_module_path,
-            bridge_path=self._bridge_path,
-            timeout=self.startup_timeout,
-        )
+        await self.get_backend().initialize()
         self.is_alive = True
 
     async def reset(self) -> None:
@@ -94,7 +73,6 @@ class SRTWorkspace(LocalWorkspace):
             except Exception:
                 pass
 
-        self._backend = None
         self.is_alive = False
 
     def consume_tool_call_violations(
