@@ -205,7 +205,7 @@ class E2BWorkspaceManager(WorkspaceManagerBase):
             session_id (`str`):
                 Session identifier (unused; sandboxes are
                 per-workspace, sessions partition under
-                ``sessions/<session_id>/``).
+                ``.runtime/sessions/<session_id>/``).
             workspace_id (`str`):
                 Stable workspace identifier — the cache key and the
                 value stored in the sandbox's

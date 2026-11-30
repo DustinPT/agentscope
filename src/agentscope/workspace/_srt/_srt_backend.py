@@ -20,6 +20,7 @@ from ...tool import (
     ShellSnapshot,
 )
 from ...tool._tool_call_context import get_current_tool_call
+from .._runtime_layout import ensure_runtime_dirs
 from ._sandbox_runtime_executor import SandboxCommandResult, SandboxRuntimeExecutor
 
 
@@ -116,8 +117,9 @@ class SRTBackend(BackendBase):
         self._mark_initializing()
         try:
             os.makedirs(self._workdir, exist_ok=True)
-            for subdir in ("sessions", "data", "projects", "scratch"):
+            for subdir in ("data", "projects", "scratch"):
                 os.makedirs(os.path.join(self._workdir, subdir), exist_ok=True)
+            await ensure_runtime_dirs(self, self._workdir)
 
             if not os.path.isfile(self._srt_settings_path):
                 raise FileNotFoundError(

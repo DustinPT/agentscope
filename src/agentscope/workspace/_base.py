@@ -12,6 +12,7 @@ from abc import abstractmethod
 from typing import Self
 
 from ..tool import BackendBase, ToolBase
+from ._runtime_layout import ensure_runtime_dirs, runtime_root
 from ._utils import DEFAULT_WORKSPACE_DIRS
 
 
@@ -104,12 +105,14 @@ class WorkspaceBase:
         await backend.ensure_dir(self.workdir)
         for subdir in self._workspace_dirs:
             await backend.ensure_dir(backend.join_path(self.workdir, subdir))
+        await ensure_runtime_dirs(backend, self.workdir)
 
     async def _reset_workspace_dirs(self) -> None:
         """Remove the standard workspace subdirectories."""
         backend = self.get_backend()
         for subdir in self._workspace_dirs:
             await backend.delete_path(backend.join_path(self.workdir, subdir))
+        await backend.delete_path(runtime_root(backend, self.workdir))
 
     # ── builtin-tool discovery ─────────────────────────────────────
 

@@ -2,6 +2,7 @@
 """Managed skill and MCP package storage for agent-level disclosure."""
 
 import asyncio
+import hashlib
 import io
 import json
 import os

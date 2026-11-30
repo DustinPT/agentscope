@@ -14,6 +14,7 @@ from typing import Any
 from ..._logging import logger
 from ...tool import ToolBase
 from .._base import WorkspaceBase
+from .._runtime_layout import runtime_agentscope_home_glob_helper_path
 from .._utils import DEFAULT_WORKSPACE_INSTRUCTIONS
 from ._docker_backend import DockerBackend
 from ._make_dockerfile import (
@@ -91,7 +92,7 @@ class DockerWorkspace(WorkspaceBase):
                 ephemeral — files written under ``/workspace`` live
                 only in the container's writable layer and are lost
                 on :meth:`close`. When set, the directory is created
-                on demand and the ``sessions/`` layout is mirrored
+                on demand and the ``.runtime/`` layout is mirrored
                 host-side.
             node_version (`str | None`, optional):
                 Major Node.js version to bake into the image (e.g.
@@ -235,7 +236,10 @@ class DockerWorkspace(WorkspaceBase):
     @property
     def _glob_helper_path(self) -> str | None:
         """Path of the standalone glob helper inside the container."""
-        return f"{AGENTSCOPE_HOME}/_glob_helper.py"
+        return runtime_agentscope_home_glob_helper_path(
+            self.get_backend(),
+            AGENTSCOPE_HOME,
+        )
 
     # ── tool / MCP / skill discovery ────────────────────────────
 

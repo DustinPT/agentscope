@@ -12,6 +12,11 @@ from ...message import TextBlock, ToolResultState
 from ...permission import PermissionBehavior, PermissionContext, PermissionDecision
 from ...tool import ParamsBase, ToolBase, ToolChunk
 from ...workspace import AgentWorkspaceContext
+from ...workspace._runtime_layout import (
+    materialize_uploaded_dir,
+    runtime_skill_cache_dir,
+    runtime_skill_cache_root,
+)
 from .._service._fixed_skill_catalog import FixedSkillCatalog
 
 
@@ -34,8 +39,9 @@ class Skill(ToolBase):
 
     name = "Skill"
     description = (
-        "Read a fixed skill file, usually SKILL.md, from the current "
-        "session's disclosed skill catalog."
+        "Install a fixed skill into the current workspace when the "
+        "workspace is available, then read a fixed skill text file, "
+        "usually SKILL.md, from the session's disclosed skill catalog."
     )
     input_schema: dict[str, Any] = _SkillParams.model_json_schema()
     is_concurrency_safe: bool = False
@@ -52,7 +58,7 @@ class Skill(ToolBase):
         catalog: FixedSkillCatalog,
     ) -> None:
         super().__init__()
-        del workspace
+        self._workspace = workspace
         self._catalog = catalog
 
     async def check_permissions(
@@ -92,6 +98,9 @@ class Skill(ToolBase):
         relative_path: str = "SKILL.md",
     ) -> ToolChunk:
         try:
+            entry = self._catalog.get_entry(skill)
+            if entry is None:
+                raise KeyError(skill)
             entry, display_path, content = self._catalog.read_file(
                 skill,
                 relative_path=relative_path,
@@ -114,11 +123,42 @@ class Skill(ToolBase):
                 state=ToolResultState.ERROR,
             )
 
+        workspace_state = await self._workspace.wait_until_ready(
+            timeout=None,
+            require_workspace=False,
+        )
+        install_result = "skipped"
+        install_path: str | None = None
+        install_error: str | None = None
+        if workspace_state.workspace_available:
+            backend = self._workspace.get_backend()
+            install_path = runtime_skill_cache_dir(
+                backend,
+                self._workspace.workdir,
+                entry.name,
+                entry.content_hash,
+            )
+            try:
+                await backend.ensure_dir(
+                    runtime_skill_cache_root(backend, self._workspace.workdir),
+                )
+                await materialize_uploaded_dir(
+                    backend,
+                    entry.dir,
+                    install_path,
+                )
+                install_result = "installed"
+            except Exception as exc:  # noqa: BLE001
+                install_result = "failed"
+                install_error = str(exc)
+
         payload: dict[str, object] = {
             "skill": entry.name,
             "relative_path": display_path,
             "content": content,
-            "source": entry.source,
-            "content_hash": entry.content_hash,
+            "install_result": install_result,
+            "install_path": install_path,
         }
+        if install_error:
+            payload["install_error"] = install_error
         return self._result(payload)

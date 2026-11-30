@@ -25,7 +25,7 @@ workspace at {workdir} with the following structure:
 {workdir}
 ├── projects/    # task or project directories you create and maintain
 ├── scratch/     # disposable experiments and temporary files you manage
-└── sessions/    # per-session runtime files — system-managed
+└── .runtime/    # system-managed runtime files; do not modify unless asked
 ```
 
 This workspace is your personal working environment. You are responsible for \
@@ -88,12 +88,9 @@ uv venv && uv pip install ...
 - Never install packages into a shared or global environment — each project \
 must manage its own dependencies to avoid conflicts.</workspace>"""
 
-DEFAULT_SKILLS_DIR = "skills"
-DEFAULT_SESSIONS_DIR = "sessions"
 DEFAULT_PROJECTS_DIR = "projects"
 DEFAULT_SCRATCH_DIR = "scratch"
 DEFAULT_WORKSPACE_DIRS = (
-    DEFAULT_SESSIONS_DIR,
     DEFAULT_PROJECTS_DIR,
     DEFAULT_SCRATCH_DIR,
 )

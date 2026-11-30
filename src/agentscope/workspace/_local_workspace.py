@@ -28,7 +28,7 @@ class LocalWorkspace(WorkspaceBase):
         {workdir}/
         ├── projects/     # task or project directories
         ├── scratch/      # disposable temp files
-        └── sessions/     # per-session runtime files
+        └── .runtime/     # system-managed runtime files
     """  # noqa: E501
 
     def __init__(

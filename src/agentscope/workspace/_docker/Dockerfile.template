@@ -25,6 +25,6 @@ RUN uv venv {agentscope_home}/.venv
 COPY requirements.txt {agentscope_home}/requirements.txt
 RUN if [ -s {agentscope_home}/requirements.txt ]; then uv pip install -r {agentscope_home}/requirements.txt; fi
 # Glob helper script used by the builtin Glob tool.
-COPY _glob_helper.py {agentscope_home}/_glob_helper.py
+COPY _glob_helper.py {agentscope_home}/.runtime/helpers/_glob_helper.py
 
 WORKDIR {container_workdir}

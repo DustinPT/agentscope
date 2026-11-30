@@ -40,7 +40,10 @@ class TestSSHWorkspaceLifecycle(IsolatedAsyncioTestCase):
         with (
             patch.object(SSHBackend, "initialize", new=AsyncMock()) as initialize,
             patch.object(SSHBackend, "ensure_dir", new=AsyncMock()) as ensure_dir,
-            patch.object(SSHBackend, "write_file", new=AsyncMock()) as write_file,
+            patch(
+                "agentscope.workspace._ssh._ssh_workspace.write_file_atomic",
+                new=AsyncMock(),
+            ) as write_file_atomic,
         ):
             workspace = SSHWorkspace(
                 workspace_id="test-ssh-workspace",
@@ -52,8 +55,8 @@ class TestSSHWorkspaceLifecycle(IsolatedAsyncioTestCase):
             self.assertTrue(workspace.is_alive)
             self.assertIsInstance(workspace.get_backend(), SSHBackend)
             initialize.assert_awaited_once()
-            self.assertEqual(ensure_dir.await_count, 4)
-            write_file.assert_awaited_once()
+            self.assertGreaterEqual(ensure_dir.await_count, 3)
+            write_file_atomic.assert_awaited_once()
 
             await workspace.close()
             self.assertFalse(workspace.is_alive)

@@ -8,6 +8,13 @@ from dataclasses import dataclass
 
 from ...mcp import MCPClient
 from ...workspace import AgentWorkspaceContext
+from ...workspace._runtime_layout import (
+    materialize_uploaded_dir,
+    runtime_mcp_cache_dir,
+    runtime_mcp_cache_root,
+    runtime_mcporter_config_path,
+    write_file_atomic,
+)
 from ._fixed_mcp_catalog import FixedMCPCatalog, FixedMCPEntry
 
 _SESSION_ENV_KEY = "AGENTSCOPE_SESSION_ID"
@@ -55,34 +62,30 @@ class SessionMcporter:
     def config_path(self) -> str:
         """Return the session-local mcporter config path."""
         backend = self._workspace.get_backend()
-        return backend.join_path(
+        return runtime_mcporter_config_path(
+            backend,
             self._workspace.workdir,
-            "sessions",
             self._session_id,
-            "config",
-            "mcporter.json",
         )
 
     @property
     def assets_root(self) -> str:
-        """Return the session-local directory for installed MCP packages."""
+        """Return the shared MCP cache root under the current workspace."""
         backend = self._workspace.get_backend()
-        return backend.join_path(
+        return runtime_mcp_cache_root(
+            backend,
             self._workspace.workdir,
-            "sessions",
-            self._session_id,
-            "mcps",
         )
 
-    def _asset_dir(self, name: str) -> str:
-        """Return one session-installed MCP package directory."""
+    def _asset_dir(self, name: str, content_hash: str) -> str:
+        """Return one shared cached MCP package directory."""
         backend = self._workspace.get_backend()
-        return backend.join_path(self.assets_root, name)
-
-    def _asset_hash_path(self, name: str) -> str:
-        """Return the content-hash marker path for one installed package."""
-        backend = self._workspace.get_backend()
-        return backend.join_path(self._asset_dir(name), ".agentscope_asset_hash")
+        return runtime_mcp_cache_dir(
+            backend,
+            self._workspace.workdir,
+            name,
+            content_hash,
+        )
 
     async def _run(
         self,
@@ -177,7 +180,8 @@ class SessionMcporter:
         """Persist one full session mcporter config payload."""
         backend = self._workspace.get_backend()
         await backend.ensure_dir(backend.dirname(self.config_path))
-        await backend.write_file(
+        await write_file_atomic(
+            backend,
             self.config_path,
             json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"),
         )
@@ -191,25 +195,17 @@ class SessionMcporter:
             raise KeyError(entry.name)
 
         backend = self._workspace.get_backend()
-        target_dir = self._asset_dir(entry.asset.name)
-        marker_path = self._asset_hash_path(entry.asset.name)
-        if await backend.is_dir(target_dir) and await backend.file_exists(marker_path):
-            try:
-                current_hash = (
-                    await backend.read_file(marker_path)
-                ).decode("utf-8", errors="replace").strip()
-            except Exception:
-                current_hash = ""
-            if current_hash == entry.asset.content_hash:
-                return target_dir
-
-        if await backend.file_exists(target_dir):
-            await backend.delete_path(target_dir)
+        target_dir = self._asset_dir(
+            entry.asset.name,
+            entry.asset.content_hash,
+        )
+        if await backend.is_dir(target_dir):
+            return target_dir
         await backend.ensure_dir(self.assets_root)
-        await backend.upload_directory(entry.asset.dir, target_dir)
-        await backend.write_file(
-            marker_path,
-            entry.asset.content_hash.encode("utf-8"),
+        await materialize_uploaded_dir(
+            backend,
+            entry.asset.dir,
+            target_dir,
         )
         return target_dir
 

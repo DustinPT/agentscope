@@ -182,7 +182,7 @@ class DockerWorkspaceManager(WorkspaceManagerBase):
             session_id (`str`):
                 Session identifier (unused for isolation; sessions
                 share a workdir and partition under
-                ``sessions/<session_id>/``).
+                ``.runtime/sessions/<session_id>/``).
             workspace_id (`str`):
                 Stable workspace identifier — used both as the cache
                 key and the container name suffix.

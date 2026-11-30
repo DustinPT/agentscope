@@ -5,8 +5,8 @@ from __future__ import annotations
 
 from ...tool import SSHBackend
 from .._local_workspace import LocalWorkspace
+from .._runtime_layout import runtime_glob_helper_path, write_file_atomic
 from .._utils import (
-    DEFAULT_GLOB_HELPER_SCRIPT,
     DEFAULT_WORKSPACE_INSTRUCTIONS,
     _read_glob_helper_bytes,
 )
@@ -18,10 +18,7 @@ class SSHWorkspace(LocalWorkspace):
     @property
     def _glob_helper_path(self) -> str | None:
         """Path of the standalone glob helper on the remote host."""
-        return self.get_backend().join_path(
-            self.workdir,
-            DEFAULT_GLOB_HELPER_SCRIPT,
-        )
+        return runtime_glob_helper_path(self.get_backend(), self.workdir)
 
     def __init__(
         self,
@@ -63,7 +60,8 @@ class SSHWorkspace(LocalWorkspace):
         backend = self.get_backend()
         await backend.initialize()
         await self._ensure_workspace_dirs()
-        await backend.write_file(
+        await write_file_atomic(
+            backend,
             self._glob_helper_path,
             _read_glob_helper_bytes(),
         )

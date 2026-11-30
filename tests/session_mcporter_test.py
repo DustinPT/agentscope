@@ -24,7 +24,7 @@ class SessionMcporterTest(IsolatedAsyncioTestCase):
             return_value=Mock(exit_code=0, stdout=b"{}", stderr=b""),
         )
         backend.join_path.return_value = (
-            "/workspace/sessions/session-1/config/mcporter.json"
+            "/workspace/.runtime/sessions/session-1/config/mcporter.json"
         )
         workspace = Mock()
         workspace.workdir = "/workspace"
@@ -45,7 +45,7 @@ class SessionMcporterTest(IsolatedAsyncioTestCase):
             [
                 "mcporter",
                 "--config",
-                "/workspace/sessions/session-1/config/mcporter.json",
+                "/workspace/.runtime/sessions/session-1/config/mcporter.json",
                 "list",
                 "playwright",
                 "--json",
@@ -62,10 +62,10 @@ class SessionMcporterTest(IsolatedAsyncioTestCase):
             backend = LocalBackend()
             mcp_dir = backend.join_path(
                 workdir,
-                "sessions",
-                "session-1",
+                ".runtime",
+                "cache",
                 "mcps",
-                "playwright",
+                "playwright-hash-1",
             )
             await backend.ensure_dir(mcp_dir)
             await backend.write_file(
@@ -168,10 +168,10 @@ class SessionMcporterTest(IsolatedAsyncioTestCase):
 
             installed_dir = backend.join_path(
                 workdir,
-                "sessions",
-                "session-1",
+                ".runtime",
+                "cache",
                 "mcps",
-                "playwright",
+                "playwright-hash-1",
             )
             self.assertTrue(await backend.is_dir(installed_dir))
             self.assertEqual(

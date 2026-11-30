@@ -11,6 +11,11 @@ from pydantic import Field
 from ...message import TextBlock, ToolResultState
 from ...permission import PermissionBehavior, PermissionContext, PermissionDecision
 from ...tool import ParamsBase, ToolBase, ToolChunk
+from ...workspace._runtime_layout import (
+    materialize_uploaded_dir,
+    runtime_skill_cache_dir,
+    runtime_skill_cache_root,
+)
 from .._service._skill_library import SkillLibraryService
 from ...workspace import WorkspaceBase
 
@@ -95,46 +100,29 @@ class DownloadSkill(ToolBase):
             skill_name=skill,
         )
         backend = self._workspace.get_backend()
-        skills_root = backend.join_path(self._workspace.workdir, "skills")
-        target_dir = backend.join_path(skills_root, record.name)
-        skill_md_path = backend.join_path(target_dir, "SKILL.md")
-        metadata_path = backend.join_path(
-            skills_root,
-            f".{record.name}.json",
+        skills_root = runtime_skill_cache_root(
+            backend,
+            self._workspace.workdir,
         )
-
-        cached = False
-        if await backend.file_exists(metadata_path) and await backend.file_exists(skill_md_path):
-            try:
-                metadata = json.loads(
-                    (await backend.read_file(metadata_path)).decode("utf-8"),
-                )
-                cached = metadata.get("content_hash") == record.content_hash
-            except Exception:
-                cached = False
+        target_dir = runtime_skill_cache_dir(
+            backend,
+            self._workspace.workdir,
+            record.name,
+            record.content_hash,
+        )
+        skill_md_path = backend.join_path(target_dir, "SKILL.md")
 
         await backend.ensure_dir(skills_root)
-        if not cached:
-            if await backend.file_exists(target_dir):
-                await backend.delete_path(target_dir)
-            await backend.upload_directory(local_skill_dir, target_dir)
-            metadata_payload = {
-                "name": record.name,
-                "content_hash": record.content_hash,
-                "downloaded_at": record.updated_at.isoformat(),
-            }
-            await backend.write_file(
-                metadata_path,
-                json.dumps(
-                    metadata_payload,
-                    ensure_ascii=False,
-                    indent=2,
-                ).encode("utf-8"),
-            )
+        await materialize_uploaded_dir(
+            backend,
+            local_skill_dir,
+            target_dir,
+        )
 
         return self._result(
             {
                 "skill": record.name,
                 "skill_md_path": skill_md_path,
+                "cached_dir": target_dir,
             },
         )

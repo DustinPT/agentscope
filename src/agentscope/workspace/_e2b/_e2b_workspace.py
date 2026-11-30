@@ -11,6 +11,7 @@ from typing import Any
 from ..._logging import logger
 from ...tool import ToolBase
 from .._base import WorkspaceBase
+from .._runtime_layout import runtime_agentscope_home_glob_helper_path
 from .._utils import (
     DEFAULT_WORKSPACE_INSTRUCTIONS,
     _read_glob_helper_bytes,
@@ -214,7 +215,10 @@ class E2BWorkspace(WorkspaceBase):
     @property
     def _glob_helper_path(self) -> str | None:
         """Path of the standalone glob helper inside the sandbox."""
-        return f"{AGENTSCOPE_HOME}/_glob_helper.py"
+        return runtime_agentscope_home_glob_helper_path(
+            self.get_backend(),
+            AGENTSCOPE_HOME,
+        )
 
     # ── tool / MCP / skill discovery ────────────────────────────
 
@@ -371,8 +375,9 @@ class E2BWorkspace(WorkspaceBase):
                     f"stdout: {r.stdout.decode(errors='replace')}",
                 )
 
+        await self._exec(f"mkdir -p {AGENTSCOPE_HOME}/.runtime/helpers")
         await self._sandbox.files.write(
-            f"{AGENTSCOPE_HOME}/_glob_helper.py",
+            f"{AGENTSCOPE_HOME}/.runtime/helpers/_glob_helper.py",
             _read_glob_helper_bytes(),
         )
 
