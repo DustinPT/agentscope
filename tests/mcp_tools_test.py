@@ -3,7 +3,7 @@
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock
 
-from agentscope.app._tools._mcp_tools import CallMCPTool, UseMCP
+from agentscope.app._tools._mcp_tools import CallMCPTool, ReadMCPToolSchema, UseMCP
 from agentscope.app._service._session_mcporter import McporterCommandError
 from agentscope.message import ToolCallBlock, ToolResultBlock, ToolResultState, AssistantMsg
 from agentscope.state import AgentState
@@ -186,3 +186,39 @@ class MCPToolsTest(IsolatedAsyncioTestCase):
 
         self.assertEqual(chunk.state, ToolResultState.SUCCESS)
         self.assertIn("read_mcp_tool_schema", chunk.metadata["next_step"])
+
+    async def test_read_mcp_tool_schema_omits_cli_options(self) -> None:
+        """Schema reads should hide duplicate CLI option metadata."""
+        session_mcporter = Mock()
+        session_mcporter.read_tool_schema = AsyncMock(
+            return_value={
+                "name": "add",
+                "description": "Return the sum of two integers.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "a": {"type": "integer"},
+                        "b": {"type": "integer"},
+                    },
+                    "required": ["a", "b"],
+                },
+                "options": [
+                    {"property": "a", "cliName": "a"},
+                    {"property": "b", "cliName": "b"},
+                ],
+            },
+        )
+        tool = ReadMCPToolSchema(
+            workspace=object(),
+            session_mcporter=session_mcporter,
+            catalog=object(),
+        )
+        tool._ensure_workspace = AsyncMock(return_value=None)  # type: ignore[method-assign]
+
+        chunk = await tool.call(mcp="test_mcp", tool="add")
+
+        self.assertEqual(chunk.state, ToolResultState.SUCCESS)
+        self.assertEqual(chunk.metadata["mcp"], "test_mcp")
+        self.assertEqual(chunk.metadata["tool"], "add")
+        self.assertNotIn("options", chunk.metadata["schema"])
+        self.assertEqual(chunk.metadata["schema"]["name"], "add")

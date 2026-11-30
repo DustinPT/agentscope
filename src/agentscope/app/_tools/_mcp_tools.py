@@ -193,6 +193,13 @@ class ReadMCPToolSchema(_BaseSessionMCPTool):
     input_schema: dict[str, Any] = _ReadMCPToolSchemaParams.model_json_schema()
     is_read_only = True
 
+    @staticmethod
+    def _normalize_schema(schema: dict[str, Any]) -> dict[str, Any]:
+        """Remove CLI-only metadata that duplicates JSON schema information."""
+        normalized = dict(schema)
+        normalized.pop("options", None)
+        return normalized
+
     async def call(self, mcp: str, tool: str) -> ToolChunk:
         unavailable = await self._ensure_workspace()
         if unavailable is not None:
@@ -208,7 +215,7 @@ class ReadMCPToolSchema(_BaseSessionMCPTool):
             {
                 "mcp": mcp,
                 "tool": tool,
-                "schema": schema,
+                "schema": self._normalize_schema(schema),
             },
         )
 
