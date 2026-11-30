@@ -185,3 +185,77 @@ class SessionMcporterTest(IsolatedAsyncioTestCase):
                 payload["mcpServers"]["playwright"]["args"],
                 ["run", "python", backend.join_path(installed_dir, "server.py")],
             )
+
+    async def test_run_retries_with_npx_only_when_mcporter_is_missing(self) -> None:
+        """Missing mcporter binaries should retry via npx."""
+        backend = Mock()
+        backend.exec_shell = AsyncMock(
+            side_effect=[
+                Mock(
+                    exit_code=127,
+                    stdout=b"",
+                    stderr=b"bash: line 1: mcporter: command not found\n",
+                ),
+                Mock(exit_code=0, stdout=b"{}", stderr=b""),
+            ],
+        )
+        backend.expanduser = AsyncMock(return_value="/home/sandbox/.local/bin/npx")
+        backend.file_exists = AsyncMock(return_value=False)
+        workspace = Mock()
+        workspace.workdir = "/workspace"
+        workspace.get_backend.return_value = backend
+
+        mcporter = SessionMcporter(
+            workspace=workspace,
+            session_id="session-1",
+            catalog=Mock(),
+        )
+
+        exit_code, stdout, stderr = await mcporter._run("list", "playwright", "--json")
+
+        self.assertEqual((exit_code, stdout, stderr), (0, "{}", ""))
+        self.assertEqual(backend.exec_shell.await_count, 2)
+        retry_command = backend.exec_shell.await_args_list[1].args[0]
+        self.assertEqual(
+            retry_command,
+            [
+                "npx",
+                "--yes",
+                "mcporter",
+                "--config",
+                mcporter.config_path,
+                "list",
+                "playwright",
+                "--json",
+            ],
+        )
+
+    async def test_run_does_not_retry_with_npx_for_nested_server_errors(self) -> None:
+        """Nested mcporter failures should surface directly without npx fallback."""
+        backend = Mock()
+        backend.exec_shell = AsyncMock(
+            return_value=Mock(
+                exit_code=127,
+                stdout=b"",
+                stderr=(
+                    b"/workspace/.venv/bin/python: can't open file "
+                    b"'/workspace/server.py': [Errno 2] No such file or directory\n"
+                ),
+            ),
+        )
+        workspace = Mock()
+        workspace.workdir = "/workspace"
+        workspace.get_backend.return_value = backend
+
+        mcporter = SessionMcporter(
+            workspace=workspace,
+            session_id="session-1",
+            catalog=Mock(),
+        )
+
+        exit_code, stdout, stderr = await mcporter._run("list", "playwright", "--json")
+
+        self.assertEqual(exit_code, 127)
+        self.assertEqual(stdout, "")
+        self.assertIn("server.py", stderr)
+        backend.exec_shell.assert_awaited_once()

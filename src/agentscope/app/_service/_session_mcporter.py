@@ -124,10 +124,14 @@ class SessionMcporter:
             marker in combined
             for marker in (
                 "mcporter: not found",
-                "command not found",
-                "no such file or directory",
-                "executable file not found",
+                "mcporter: command not found",
+                "command not found: mcporter",
+                "no such file or directory: 'mcporter'",
+                'no such file or directory: "mcporter"',
             )
+        ) or (
+            "executable file not found" in combined
+            and "mcporter" in combined
         )
 
     async def _resolve_npx_command(self) -> list[str]:
